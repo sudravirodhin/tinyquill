@@ -5,7 +5,7 @@ A free, no-frills, native Rust, 100% offline dictation and meeting-transcription
 ## Quick Start (Download & Run)
 
 ### Windows (Recommended — Full Tray App & Meeting Mode)
-1. Download `tinyquill-v0.1.0-windows-x86_64.zip` (or the latest `*-windows-x86_64.zip`) from [GitHub Releases](https://github.com/sudravirodhin/tinyquill/releases/latest) and extract it.
+1. Download `tinyquill-v0.1.1-windows-x86_64.zip` (or the latest `*-windows-x86_64.zip`) from [GitHub Releases](https://github.com/sudravirodhin/tinyquill/releases/latest) and extract it.
 2. Double-click `tinyquill.exe`. Because binaries are currently unsigned, Windows SmartScreen may show *"Windows protected your PC"* — click **More info → Run anyway**.
 3. On first launch, TinyQuill automatically downloads its offline speech models (~40 MB total) to `%LOCALAPPDATA%\tinyquill\models\`. Meeting Mode speaker diarization lazily downloads an additional ~25 MB ONNX model the first time you record a meeting.
 4. Hold `Ctrl+Win` to dictate and release to paste (quick double-tap for hands-free; `Esc` cancels). Right-click the system tray icon for hotkeys, **Start with Windows**, **Dictionary**, and **Record Meeting** (`Ctrl+Alt+M`).

@@ -15,21 +15,22 @@ use crate::paste;
 use crate::speakers::{self, LabelFileWatcher, LastMeetingSpeakers, SpeakerStore};
 use crate::startup;
 use crate::tray::{
-    TrayIcon, TrayState, CMD_COPY_LAST, CMD_DISMISS_SUGGESTIONS, CMD_IGNORE_LAST_AUTOFIX,
-    CMD_LABEL_LAST_SPEAKERS, CMD_MEETING_APP_BASE, CMD_MEETING_SYSTEM_AUDIO, CMD_OPEN_CONFIG,
-    CMD_OPEN_DICTIONARY, CMD_OPEN_LOG, CMD_OPEN_MEETINGS_DIR, CMD_OPEN_MODELS, CMD_PILL_POS_BASE,
-    CMD_QUIT, CMD_RECENT_BASE, CMD_RECENT_MEETING_BASE, CMD_SCAN_HISTORY, CMD_STOP_MEETING,
-    CMD_SUGGESTION_BASE, CMD_TOGGLE_DICTATION, CMD_TOGGLE_EARCONS, CMD_TOGGLE_PRE_ROLL,
-    CMD_TOGGLE_STARTUP, WM_TRAY_ICON,
+    TrayIcon, TrayMenuSnapshot, TrayState, CMD_COPY_LAST, CMD_DISMISS_SUGGESTIONS,
+    CMD_IGNORE_LAST_AUTOFIX, CMD_LABEL_LAST_SPEAKERS, CMD_MEETING_APP_BASE,
+    CMD_MEETING_SYSTEM_AUDIO, CMD_OPEN_CONFIG, CMD_OPEN_DICTIONARY, CMD_OPEN_LOG,
+    CMD_OPEN_MEETINGS_DIR, CMD_OPEN_MODELS, CMD_PILL_POS_BASE, CMD_QUIT, CMD_RECENT_BASE,
+    CMD_RECENT_MEETING_BASE, CMD_SCAN_HISTORY, CMD_STOP_MEETING, CMD_SUGGESTION_BASE,
+    CMD_TOGGLE_DICTATION, CMD_TOGGLE_EARCONS, CMD_TOGGLE_PRE_ROLL, CMD_TOGGLE_STARTUP,
+    WM_TRAY_ICON,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::OsStr;
 use std::fs;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 use windows::core::PCWSTR;
@@ -57,6 +58,10 @@ enum AppEvent {
     MeetingToastExpired { generation: u64 },
     MeetingIdleStop,
     MeetingError(String),
+    MeetingStopped {
+        show_toast: bool,
+        result: Result<PathBuf, String>,
+    },
     SpeakerModelReady {
         pending_target: LoopbackTarget,
         result: Result<Arc<SpeakerEmbedder>, String>,
@@ -100,6 +105,7 @@ struct AppState {
     models: Option<Arc<tinyasr::Models>>,
     worker: Option<DictationWorker>,
     meeting: Option<MeetingRecorder>,
+    meeting_finalizing: Option<thread::JoinHandle<()>>,
     speaker_embedder: Option<Arc<SpeakerEmbedder>>,
     speaker_model_loading: bool,
     label_watcher: LabelFileWatcher,
@@ -115,6 +121,15 @@ struct AppState {
 
 thread_local! {
     static APP: RefCell<Option<AppState>> = const { RefCell::new(None) };
+    static MENU_OPEN: Cell<bool> = const { Cell::new(false) };
+}
+
+struct MenuOpenGuard;
+
+impl Drop for MenuOpenGuard {
+    fn drop(&mut self) {
+        MENU_OPEN.with(|f| f.set(false));
+    }
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -242,6 +257,7 @@ fn run_tray_app() -> Result<(), String> {
             models: None,
             worker: None,
             meeting: None,
+            meeting_finalizing: None,
             speaker_embedder: None,
             speaker_model_loading: false,
             label_watcher: LabelFileWatcher::new(config::label_speakers_path()),
@@ -292,8 +308,10 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_CLOSE | WM_DESTROY => {
             APP.with(|cell| {
-                if let Some(app) = cell.borrow_mut().as_mut() {
-                    stop_meeting(app, false);
+                if let Ok(mut borrow) = cell.try_borrow_mut()
+                    && let Some(app) = borrow.as_mut()
+                {
+                    stop_meeting_sync(app);
                 }
             });
             unsafe {
@@ -307,7 +325,9 @@ unsafe extern "system" fn main_wnd_proc(
 
 fn drain_events() {
     APP.with(|cell| {
-        let mut borrow = cell.borrow_mut();
+        let Ok(mut borrow) = cell.try_borrow_mut() else {
+            return;
+        };
         let Some(app) = borrow.as_mut() else {
             return;
         };
@@ -439,14 +459,20 @@ fn drain_events() {
                 }
                 AppEvent::MeetingIdleStop => {
                     if app.meeting.is_some() {
-                        stop_meeting(app, true);
+                        stop_meeting_async(app, true);
                     }
                 }
                 AppEvent::MeetingError(err) => {
                     tracing::error!("meeting recording error: {err}");
                     if app.meeting.is_some() {
-                        stop_meeting(app, true);
+                        stop_meeting_async(app, true);
                     }
+                }
+                AppEvent::MeetingStopped { show_toast, result } => {
+                    if let Some(h) = app.meeting_finalizing.take() {
+                        let _ = h.join();
+                    }
+                    handle_meeting_stopped(app, show_toast, result);
                 }
                 AppEvent::SpeakerModelReady {
                     pending_target,
@@ -721,6 +747,9 @@ fn refresh_idle_tray_state(app: &AppState) {
     if let Some(m) = app.meeting.as_ref() {
         let tip = format!("TinyQuill — Recording Meeting ({})", m.target_label());
         app.tray.set_state(TrayState::Meeting, &tip);
+    } else if app.meeting_finalizing.is_some() {
+        app.tray
+            .set_state(TrayState::Transcribing, "TinyQuill — Finalizing meeting...");
     } else {
         let tip = format!(
             "TinyQuill — Ready ({})",
@@ -750,7 +779,11 @@ fn show_meeting_toast(app: &mut AppState, text: String) {
 
 fn toggle_meeting_hotkey(app: &mut AppState) {
     if app.meeting.is_some() {
-        stop_meeting(app, true);
+        stop_meeting_async(app, true);
+        return;
+    }
+    if app.meeting_finalizing.is_some() {
+        show_meeting_toast(app, "Still finalizing previous meeting...".to_string());
         return;
     }
     reload_config_if_changed(app);
@@ -783,6 +816,10 @@ fn start_meeting(app: &mut AppState, target: LoopbackTarget) {
     reload_config_if_changed(app);
     check_and_apply_speaker_labels(app);
     if app.meeting.is_some() || app.speaker_model_loading {
+        return;
+    }
+    if app.meeting_finalizing.is_some() {
+        show_meeting_toast(app, "Still finalizing previous meeting...".to_string());
         return;
     }
     if app.models.is_none() {
@@ -919,12 +956,9 @@ fn start_meeting_with_embedder(
     }
 }
 
-fn stop_meeting(app: &mut AppState, show_toast: bool) {
-    let Some(recorder) = app.meeting.take() else {
-        return;
-    };
-    let result = recorder.stop(&app.mic);
+fn handle_meeting_stopped(app: &mut AppState, show_toast: bool, result: Result<PathBuf, String>) {
     if matches!(app.session, SessionState::Idle) {
+        app.overlay.hide();
         refresh_idle_tray_state(app);
     }
     match result {
@@ -950,25 +984,101 @@ fn stop_meeting(app: &mut AppState, show_toast: bool) {
     }
 }
 
+fn stop_meeting_async(app: &mut AppState, show_toast: bool) {
+    let Some(mut recorder) = app.meeting.take() else {
+        return;
+    };
+    recorder.detach_mic(&app.mic);
+    let slot = Arc::new(Mutex::new(Some(recorder)));
+    let slot_bg = Arc::clone(&slot);
+    let h_raw = app.hwnd.0 as isize;
+    let tx = app.event_tx.clone();
+    match thread::Builder::new()
+        .name("tinyquill-meeting-stop".into())
+        .spawn(move || {
+            let rec = slot_bg.lock().ok().and_then(|mut g| g.take());
+            let result = match rec {
+                Some(r) => r.finish_stop(),
+                None => Err("meeting recorder missing during finalization".to_string()),
+            };
+            let h = HWND(h_raw as *mut _);
+            post_event(
+                h,
+                &tx,
+                AppEvent::MeetingStopped { show_toast, result },
+            );
+        }) {
+        Ok(handle) => {
+            app.meeting_finalizing = Some(handle);
+            if matches!(app.session, SessionState::Idle) {
+                app.tray.set_state(
+                    TrayState::Transcribing,
+                    "TinyQuill — Finalizing meeting...",
+                );
+                app.overlay
+                    .update(PillState::Transcribing, "Finalizing meeting...");
+            }
+        }
+        Err(err) => {
+            tracing::warn!("failed to spawn meeting stop thread ({err}); finalizing synchronously");
+            let rec = slot.lock().ok().and_then(|mut g| g.take());
+            if let Some(r) = rec {
+                let result = r.finish_stop();
+                handle_meeting_stopped(app, show_toast, result);
+            }
+        }
+    }
+}
+
+fn stop_meeting_sync(app: &mut AppState) {
+    if let Some(mut recorder) = app.meeting.take() {
+        recorder.detach_mic(&app.mic);
+        let _ = recorder.finish_stop();
+    }
+    if let Some(handle) = app.meeting_finalizing.take() {
+        let _ = handle.join();
+    }
+    if matches!(app.session, SessionState::Idle) {
+        refresh_idle_tray_state(app);
+    }
+}
+
 fn show_tray_menu() {
-    APP.with(|cell| {
-        let mut borrow = cell.borrow_mut();
-        let Some(app) = borrow.as_mut() else {
-            return;
+    let already_open = MENU_OPEN.with(|f| {
+        if f.get() {
+            true
+        } else {
+            f.set(true);
+            false
+        }
+    });
+    if already_open {
+        return;
+    }
+    let _guard = MenuOpenGuard;
+
+    // Build an owned snapshot and release APP's RefCell borrow before TrackPopupMenu pumps messages.
+    let snap = APP.with(|cell| {
+        let Ok(mut borrow) = cell.try_borrow_mut() else {
+            return None;
         };
+        let app = borrow.as_mut()?;
         reload_config_if_changed(app);
         check_and_apply_speaker_labels(app);
         let is_recording = matches!(
             app.session,
             SessionState::Recording { .. } | SessionState::TailHold { .. }
         );
-        let meeting_label = app.meeting.as_ref().map(|m| m.target_label().to_string());
-        let status_owned = if app.worker.is_none() {
+        let meeting_active_label = app.meeting.as_ref().map(|m| m.target_label().to_string());
+        let meeting_finalizing = app.meeting_finalizing.is_some();
+        let status_line = if app.worker.is_none() {
             "TinyQuill — Loading models...".to_string()
         } else if is_recording {
             "TinyQuill — Listening".to_string()
-        } else if let Some(ref lbl) = meeting_label {
+        } else if let Some(ref lbl) = meeting_active_label {
             format!("TinyQuill — Recording Meeting ({lbl})")
+        } else if meeting_finalizing {
+            "TinyQuill — Finalizing meeting...".to_string()
         } else {
             format!(
                 "TinyQuill — Ready ({})",
@@ -978,35 +1088,56 @@ fn show_tray_menu() {
         if app.dict_mgr.reload_if_changed(app.cfg_mgr.current()) {
             app.suggestions.prune_known(&app.dict_mgr.current());
         }
-        if meeting_label.is_none() {
+        if meeting_active_label.is_none() && !meeting_finalizing {
             app.cached_audio_apps = loopback::list_audio_apps().unwrap_or_default();
         }
         let meetings_dir = config::meetings_output_dir(app.cfg_mgr.current());
         app.cached_recent_meetings = meeting::list_recent_meetings(&meetings_dir, 10);
-        let has_last_speakers = LastMeetingSpeakers::load(&config::last_meeting_speakers_path())
-            .is_some_and(|l| !l.speakers.is_empty());
+        let has_last_meeting_speakers =
+            LastMeetingSpeakers::load(&config::last_meeting_speakers_path())
+                .is_some_and(|l| !l.speakers.is_empty());
 
         let startup_enabled = startup::is_enabled();
-        let recent = app.history.recent(10);
-        let cmd = app.tray.show_menu(
-            &status_owned,
+        let recent: Vec<_> = app.history.recent(10).into_iter().cloned().collect();
+        Some(TrayMenuSnapshot {
+            hwnd: app.hwnd,
+            status_line,
             is_recording,
-            app.models.is_some(),
-            meeting_label.as_deref(),
-            &app.cached_audio_apps,
-            &app.cached_recent_meetings,
-            has_last_speakers,
-            app.cfg_mgr.current().mic_mode == MicMode::WarmPreRoll,
-            app.cfg_mgr.current().earcons.enabled,
+            models_ready: app.models.is_some(),
+            meeting_active_label,
+            meeting_finalizing,
+            audio_apps: app.cached_audio_apps.clone(),
+            recent_meetings: app.cached_recent_meetings.clone(),
+            has_last_meeting_speakers,
+            warm_pre_roll: app.cfg_mgr.current().mic_mode == MicMode::WarmPreRoll,
+            earcons_enabled: app.cfg_mgr.current().earcons.enabled,
             startup_enabled,
-            app.cfg_mgr.current().overlay.position,
-            &recent,
-            app.suggestions.items(),
-            app.last_autofix.as_ref(),
-        );
-        let Some(cmd) = cmd else {
+            pill_position: app.cfg_mgr.current().overlay.position,
+            recent,
+            suggestions: app.suggestions.items().to_vec(),
+            last_autofix: app.last_autofix.clone(),
+        })
+    });
+    let Some(snap) = snap else {
+        return;
+    };
+
+    let Some(cmd) = TrayIcon::show_menu_popup(&snap) else {
+        return;
+    };
+    let startup_enabled = snap.startup_enabled;
+
+    APP.with(|cell| {
+        let Ok(mut borrow) = cell.try_borrow_mut() else {
             return;
         };
+        let Some(app) = borrow.as_mut() else {
+            return;
+        };
+        let is_recording = matches!(
+            app.session,
+            SessionState::Recording { .. } | SessionState::TailHold { .. }
+        );
         match cmd {
             CMD_TOGGLE_DICTATION => {
                 if is_recording {
@@ -1083,7 +1214,7 @@ fn show_tray_menu() {
                 open_with_shell(&config::log_path());
             }
             CMD_STOP_MEETING => {
-                stop_meeting(app, true);
+                stop_meeting_async(app, true);
             }
             CMD_MEETING_SYSTEM_AUDIO => {
                 start_meeting(app, LoopbackTarget::SystemAudio);
@@ -1107,7 +1238,7 @@ fn show_tray_menu() {
                 open_with_shell(&app.models_dir);
             }
             CMD_QUIT => {
-                stop_meeting(app, false);
+                stop_meeting_sync(app);
                 unsafe {
                     PostQuitMessage(0);
                 }

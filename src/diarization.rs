@@ -406,6 +406,7 @@ impl OnlineDiarizer {
     }
 }
 
+#[allow(dead_code)]
 fn mean_normalized_embedding(embeddings: &[&[f32]]) -> Vec<f32> {
     let Some(first) = embeddings.first() else {
         return Vec::new();
@@ -432,17 +433,30 @@ fn truncate_quote(text: &str) -> String {
     out
 }
 
-/// Global average-linkage agglomerative clustering pass run on meeting stop.
-/// Merges early split speakers across all remote embedded turns, matches frozen saved voiceprints
-/// 1-to-1 best-first, reassigns `< min_diarization_ms` turns via 3 s inheritance, and returns
-/// `LastMeetingSpeaker` summaries (centroids + sample quotes only; zero audio stored).
+fn dot_normalized(a: &[f32], b: &[f32]) -> f32 {
+    if a.len() != b.len() {
+        return 0.0;
+    }
+    a.iter()
+        .zip(b.iter())
+        .map(|(&x, &y)| x * y)
+        .sum::<f32>()
+        .clamp(-1.0, 1.0)
+}
+
+/// Two-stage centroid-linkage agglomerative clustering run on meeting stop.
+/// Stage 1 uses a maintained similarity matrix (O(N^2) merges) to group embedded remote turns
+/// into tight Stage-1 clusters without recomputing pairwise cosines.
+/// Stage 2 preserves saved voiceprints, selects major speakers adaptively, softly absorbs
+/// nearby minor fragments into frozen Stage-1 centroids, routes unconfident orphans through
+/// 3 s inheritance / app-label fallback, and returns `LastMeetingSpeaker` summaries.
 pub fn refine_remote_utterances(
     utterances: &mut [MeetingUtterance],
     saved: &[SavedSpeaker],
     threshold: f32,
     fallback_label: &str,
 ) -> Vec<LastMeetingSpeaker> {
-    // Collect indices of remote utterances carrying an embedding, ordered chronologically.
+    // Collect indices of remote utterances ordered chronologically.
     let mut remote_indices: Vec<usize> = utterances
         .iter()
         .enumerate()
@@ -461,99 +475,187 @@ pub fn refine_remote_utterances(
         return Vec::new();
     }
 
-    // Start with one cluster per embedded turn.
-    let mut clusters: Vec<Vec<usize>> = embedded_indices.iter().map(|&i| vec![i]).collect();
+    // Stage 1: Fast O(N^2) centroid-linkage AHC with a maintained similarity matrix.
+    let n = embedded_indices.len();
+    let mut sums: Vec<Vec<f32>> = Vec::with_capacity(n);
+    let mut centroids: Vec<Vec<f32>> = Vec::with_capacity(n);
+    let mut members: Vec<Vec<usize>> = Vec::with_capacity(n);
+    for &ui in &embedded_indices {
+        let mut norm_emb = utterances[ui].embedding.clone().unwrap_or_default();
+        let _ = l2_normalize(&mut norm_emb);
+        sums.push(norm_emb.clone());
+        centroids.push(norm_emb);
+        members.push(vec![ui]);
+    }
+    let mut active = vec![true; n];
 
-    // Average-linkage AHC: merge highest mean pairwise cosine pair while >= threshold.
-    loop {
-        if clusters.len() <= 1 {
-            break;
-        }
-        let mut best_pair: Option<(usize, usize, f32)> = None;
-        for a in 0..clusters.len() {
-            for b in (a + 1)..clusters.len() {
-                let mut sum_sim = 0.0f32;
-                let mut pairs = 0usize;
-                for &ia in &clusters[a] {
-                    let Some(ea) = utterances[ia].embedding.as_deref() else {
-                        continue;
-                    };
-                    for &ib in &clusters[b] {
-                        let Some(eb) = utterances[ib].embedding.as_deref() else {
-                            continue;
-                        };
-                        sum_sim += cosine_similarity(ea, eb);
-                        pairs += 1;
-                    }
-                }
-                if pairs == 0 {
-                    continue;
-                }
-                let avg_sim = sum_sim / pairs as f32;
-                if best_pair.is_none_or(|(_, _, prev)| avg_sim > prev) {
-                    best_pair = Some((a, b, avg_sim));
-                }
+    let mut sim = vec![-2.0f32; n * n];
+    let mut best_j = vec![usize::MAX; n];
+    let mut best_sim = vec![-2.0f32; n];
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let v = dot_normalized(&centroids[i], &centroids[j]);
+            sim[i * n + j] = v;
+            sim[j * n + i] = v;
+            if v > best_sim[i] {
+                best_sim[i] = v;
+                best_j[i] = j;
+            }
+            if v > best_sim[j] {
+                best_sim[j] = v;
+                best_j[j] = i;
             }
         }
-        let Some((a, b, sim)) = best_pair else {
-            break;
-        };
-        if sim < threshold {
-            break;
-        }
-        let merged = clusters.remove(b);
-        clusters[a].extend(merged);
     }
 
-    // Order clusters by earliest turn timestamp.
-    clusters.sort_by_key(|members| {
-        members
+    loop {
+        let mut best_i = usize::MAX;
+        let mut max_s = -2.0f32;
+        for i in 0..n {
+            if active[i] && best_j[i] != usize::MAX && best_sim[i] > max_s {
+                max_s = best_sim[i];
+                best_i = i;
+            }
+        }
+        if best_i == usize::MAX || max_s < threshold {
+            break;
+        }
+        let j = best_j[best_i];
+        let (a, b) = (best_i.min(j), best_i.max(j));
+        active[b] = false;
+
+        if sums[a].len() == sums[b].len() {
+            let sb = std::mem::take(&mut sums[b]);
+            for (dst, src) in sums[a].iter_mut().zip(sb.iter()) {
+                *dst += *src;
+            }
+            let mut new_centroid = sums[a].clone();
+            if l2_normalize(&mut new_centroid) {
+                centroids[a] = new_centroid;
+            }
+        }
+        let mb = std::mem::take(&mut members[b]);
+        members[a].extend(mb);
+
+        let mut bj_a = usize::MAX;
+        let mut bs_a = -2.0f32;
+        for k in 0..n {
+            if !active[k] || k == a {
+                continue;
+            }
+            let v = dot_normalized(&centroids[a], &centroids[k]);
+            sim[a * n + k] = v;
+            sim[k * n + a] = v;
+            if v > bs_a {
+                bs_a = v;
+                bj_a = k;
+            }
+            if best_j[k] == a || best_j[k] == b {
+                let mut bk = usize::MAX;
+                let mut bsk = -2.0f32;
+                let row = k * n;
+                for m in 0..n {
+                    if !active[m] || m == k {
+                        continue;
+                    }
+                    let val = sim[row + m];
+                    if val > bsk {
+                        bsk = val;
+                        bk = m;
+                    }
+                }
+                best_j[k] = bk;
+                best_sim[k] = bsk;
+            } else if v > best_sim[k] {
+                best_j[k] = a;
+                best_sim[k] = v;
+            }
+        }
+        best_j[a] = bj_a;
+        best_sim[a] = bs_a;
+    }
+
+    struct StageCluster {
+        members: Vec<usize>,
+        centroid: Vec<f32>,
+        saved_name: Option<String>,
+    }
+
+    let mut stage1: Vec<StageCluster> = (0..n)
+        .filter(|&i| active[i])
+        .map(|i| StageCluster {
+            members: std::mem::take(&mut members[i]),
+            centroid: std::mem::take(&mut centroids[i]),
+            saved_name: None,
+        })
+        .collect();
+
+    // Stage 2: Greedy 1-to-1 best-first matching of Stage-1 centroids against frozen saved speakers.
+    let mut candidate_matches: Vec<(usize, usize, f32)> = Vec::new();
+    for (ci, cl) in stage1.iter().enumerate() {
+        for (si, spk) in saved.iter().enumerate() {
+            let s = cosine_similarity(&cl.centroid, &spk.embedding);
+            if s >= threshold {
+                candidate_matches.push((ci, si, s));
+            }
+        }
+    }
+    candidate_matches.sort_by(|a, b| b.2.total_cmp(&a.2));
+
+    let mut used_saved = vec![false; saved.len()];
+    for (ci, si, _) in candidate_matches {
+        if stage1[ci].saved_name.is_none() && !used_saved[si] {
+            stage1[ci].saved_name = Some(saved[si].name.clone());
+            used_saved[si] = true;
+        }
+    }
+
+    let min_major_turns = if n < 20 { 1 } else { (n / 100).clamp(3, 5) };
+    let mut majors: Vec<StageCluster> = Vec::new();
+    let mut minors: Vec<StageCluster> = Vec::new();
+    for cl in stage1 {
+        if cl.saved_name.is_some() || cl.members.len() >= min_major_turns {
+            majors.push(cl);
+        } else {
+            minors.push(cl);
+        }
+    }
+    if majors.is_empty() {
+        majors = minors;
+        minors = Vec::new();
+    }
+
+    // Soft absorption pass into frozen Stage-1 major centroids (no centroid drift from noisy clips).
+    let soft_threshold = (threshold - 0.10).max(0.35);
+    for minor in minors {
+        let best_major = majors
+            .iter()
+            .enumerate()
+            .map(|(mi, maj)| (mi, cosine_similarity(&minor.centroid, &maj.centroid)))
+            .max_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some((mi, s)) = best_major
+            && s >= soft_threshold
+        {
+            majors[mi].members.extend(minor.members);
+        }
+    }
+
+    // Order major clusters chronologically by earliest turn timestamp.
+    majors.sort_by_key(|cl| {
+        cl.members
             .iter()
             .map(|&i| (utterances[i].offset_ms, utterances[i].seq))
             .min()
             .unwrap_or((u64::MAX, u64::MAX))
     });
 
-    // Compute normalized centroids.
-    let centroids: Vec<Vec<f32>> = clusters
-        .iter()
-        .map(|members| {
-            let embs: Vec<&[f32]> = members
-                .iter()
-                .filter_map(|&i| utterances[i].embedding.as_deref())
-                .collect();
-            mean_normalized_embedding(&embs)
-        })
-        .collect();
-
-    // Greedy 1-to-1 best-first matching of cluster centroids against frozen saved speakers.
-    let mut candidate_matches: Vec<(usize, usize, f32)> = Vec::new();
-    for (ci, centroid) in centroids.iter().enumerate() {
-        for (si, spk) in saved.iter().enumerate() {
-            let sim = cosine_similarity(centroid, &spk.embedding);
-            if sim >= threshold {
-                candidate_matches.push((ci, si, sim));
-            }
-        }
-    }
-    candidate_matches.sort_by(|a, b| b.2.total_cmp(&a.2));
-
-    let mut cluster_labels: Vec<Option<String>> = vec![None; clusters.len()];
-    let mut used_saved = vec![false; saved.len()];
-    for (ci, si, _) in candidate_matches {
-        if cluster_labels[ci].is_none() && !used_saved[si] {
-            cluster_labels[ci] = Some(saved[si].name.clone());
-            used_saved[si] = true;
-        }
-    }
-
     // Assign `Speaker N` to unmatched clusters, avoiding collisions with saved speaker names.
     let mut next_num = 1usize;
-    let labels: Vec<String> = cluster_labels
-        .into_iter()
-        .map(|opt| {
-            if let Some(name) = opt {
-                name
+    let labels: Vec<String> = majors
+        .iter()
+        .map(|cl| {
+            if let Some(ref name) = cl.saved_name {
+                name.clone()
             } else {
                 loop {
                     let cand = format!("Speaker {next_num}");
@@ -566,19 +668,21 @@ pub fn refine_remote_utterances(
         })
         .collect();
 
-    // Write refined speaker names onto embedded remote turns.
-    for (ci, members) in clusters.iter().enumerate() {
-        for &ui in members {
+    // Write refined speaker names onto attributed embedded remote turns.
+    let mut attributed = vec![false; utterances.len()];
+    for (ci, cl) in majors.iter().enumerate() {
+        for &ui in &cl.members {
             utterances[ui].speaker = labels[ci].clone();
+            attributed[ui] = true;
         }
     }
 
-    // Re-apply 3 s inheritance chronologically for short non-embedded remote turns.
+    // Re-apply 3 s inheritance chronologically for short non-embedded and orphan remote turns.
     let mut last_remote: Option<(String, u64)> = None;
     for ui in remote_indices {
         let start_ms = utterances[ui].offset_ms;
         let end_ms = utterances[ui].end_offset_ms.max(start_ms);
-        if utterances[ui].embedding.is_some() {
+        if attributed[ui] {
             last_remote = Some((utterances[ui].speaker.clone(), end_ms));
         } else {
             let assigned = match &last_remote {
@@ -595,10 +699,10 @@ pub fn refine_remote_utterances(
         }
     }
 
-    // Build summaries for `last_meeting_speakers.json` / `label_speakers.txt`.
-    let mut summaries = Vec::with_capacity(clusters.len());
-    for (ci, members) in clusters.iter().enumerate() {
-        let mut sorted_members = members.clone();
+    // Build summaries for `last_meeting_speakers.json` / `label_speakers.txt` from majors only.
+    let mut summaries = Vec::with_capacity(majors.len());
+    for (ci, cl) in majors.iter().enumerate() {
+        let mut sorted_members = cl.members.clone();
         sorted_members.sort_by_key(|&i| (utterances[i].offset_ms, utterances[i].seq));
         let mut quotes: Vec<String> = Vec::new();
         for &ui in &sorted_members {
@@ -612,8 +716,8 @@ pub fn refine_remote_utterances(
         }
         summaries.push(LastMeetingSpeaker {
             label: labels[ci].clone(),
-            embedding: centroids[ci].clone(),
-            turn_count: members.len(),
+            embedding: cl.centroid.clone(),
+            turn_count: cl.members.len(),
             sample_quotes: quotes,
         });
     }
@@ -817,5 +921,149 @@ mod tests {
         assert_eq!(summary[0].turn_count, 2);
         assert_eq!(summary[1].label, "Speaker 1");
         assert_eq!(summary[1].turn_count, 1);
+    }
+
+    fn xorshift64(state: &mut u64) -> f32 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        ((x >> 40) as f32 / ((1u32 << 24) as f32)) * 2.0 - 1.0
+    }
+
+    #[test]
+    fn centroid_ahc_absorbs_soft_fragments_preserves_saved_and_falls_back_orphans() {
+        let saved_vec = vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0];
+        let saved = vec![SavedSpeaker {
+            name: "Cameo".into(),
+            embedding: saved_vec.clone(),
+            sample_count: 5,
+        }];
+        let mut turns = Vec::new();
+        let mut seq = 1u64;
+        let mut t_ms = 0u64;
+        let mut push_turn = |emb: Vec<f32>, text: &str, gap_ms: u64| -> usize {
+            t_ms += gap_ms;
+            let idx = turns.len();
+            turns.push(MeetingUtterance {
+                offset_ms: t_ms,
+                end_offset_ms: t_ms + 1500,
+                seq,
+                speaker: "Discord".into(),
+                is_local_mic: false,
+                text: text.into(),
+                embedding: Some(emb),
+            });
+            seq += 1;
+            t_ms += 1500;
+            idx
+        };
+
+        // 3 recurring speakers x 12 turns each (36 turns -> min_major_turns = 3)
+        for _ in 0..12 {
+            push_turn(vec![0.99, 0.10, 0.0, 0.0, 0.0, 0.0, 0.0], "Alpha line", 4000);
+            push_turn(vec![0.0, 0.99, 0.10, 0.0, 0.0, 0.0, 0.0], "Beta line", 4000);
+            push_turn(vec![0.0, 0.10, 0.99, 0.0, 0.0, 0.0, 0.0], "Gamma line", 4000);
+        }
+        // Soft noisy fragment for Alpha (cosine ~0.49 >= 0.45 soft threshold, < 0.55 main threshold)
+        // on its own orthogonal noise axis (dim 6) so it does not pre-merge with noise orphans.
+        let soft_idx = push_turn(vec![0.49, 0.0, 0.0, 0.0, 0.0, 0.0, 0.87], "Alpha noisy", 5000);
+        // Saved speaker appearing only once (must be preserved despite < min_major_turns)
+        let cameo_idx = push_turn(saved_vec, "Cameo hello", 5000);
+        // Two orthogonal 1-turn noise orphans > 3 s after prior turn
+        let orphan1_idx = push_turn(vec![0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0], "Noise one", 5000);
+        let orphan2_idx = push_turn(vec![0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0], "Noise two", 5000);
+
+        assert_eq!(turns.len(), 40);
+        let summary = refine_remote_utterances(&mut turns, &saved, 0.55, "Discord");
+
+        assert_eq!(summary.len(), 4, "expected 3 majors + 1 saved cameo");
+        assert_eq!(turns[cameo_idx].speaker, "Cameo");
+        assert_eq!(turns[soft_idx].speaker, "Speaker 1");
+        assert_eq!(turns[orphan1_idx].speaker, "Discord");
+        assert_eq!(turns[orphan2_idx].speaker, "Discord");
+
+        // Verify frozen Stage-1 centroid on Speaker 1 was NOT drifted by the soft fragment.
+        let s1 = summary.iter().find(|s| s.label == "Speaker 1").unwrap();
+        assert_eq!(s1.turn_count, 13);
+        assert!(
+            s1.embedding[6].abs() < 1e-4,
+            "frozen centroid drifted: {}",
+            s1.embedding[6]
+        );
+        assert!(summary.iter().any(|s| s.label == "Cameo" && s.turn_count == 1));
+    }
+
+    #[test]
+    fn centroid_ahc_handles_1600_turns_quickly() {
+        const DIM: usize = 256;
+        const SPEAKERS: usize = 6;
+        let mut bases = vec![vec![0.0f32; DIM]; SPEAKERS];
+        for (s, base) in bases.iter_mut().enumerate() {
+            let start = s * 32;
+            for d in start..(start + 32) {
+                base[d] = 1.0;
+            }
+            assert!(l2_normalize(base));
+        }
+
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        let mut turns = Vec::with_capacity(1600);
+        let mut t_ms = 0u64;
+
+        // 1,550 turns across 6 speakers (~0.80 cosine to speaker base; ~0.64 pairwise).
+        for i in 0..1550usize {
+            let spk = i % SPEAKERS;
+            let mut noise = vec![0.0f32; DIM];
+            for d in 0..DIM {
+                noise[d] = xorshift64(&mut rng);
+            }
+            assert!(l2_normalize(&mut noise));
+            let mut emb = vec![0.0f32; DIM];
+            for d in 0..DIM {
+                emb[d] = 0.80 * bases[spk][d] + 0.60 * noise[d];
+            }
+            assert!(l2_normalize(&mut emb));
+            turns.push(MeetingUtterance {
+                offset_ms: t_ms,
+                end_offset_ms: t_ms + 1500,
+                seq: i as u64 + 1,
+                speaker: "Discord".into(),
+                is_local_mic: false,
+                text: format!("Turn {i}"),
+                embedding: Some(emb),
+            });
+            t_ms += 6000;
+        }
+
+        // 50 orthogonal 1-turn noise vectors in unused dims 192..256.
+        for j in 0..50usize {
+            let mut emb = vec![0.0f32; DIM];
+            let d = 192 + (j % 64);
+            emb[d] = if j < 64 { 1.0 } else { -1.0 };
+            turns.push(MeetingUtterance {
+                offset_ms: t_ms,
+                end_offset_ms: t_ms + 1200,
+                seq: 1551 + j as u64,
+                speaker: "Discord".into(),
+                is_local_mic: false,
+                text: format!("Noise {j}"),
+                embedding: Some(emb),
+            });
+            t_ms += 6000;
+        }
+
+        let start = std::time::Instant::now();
+        let summary = refine_remote_utterances(&mut turns, &[], 0.55, "Discord");
+        let elapsed_ms = start.elapsed().as_millis();
+        println!("centroid_ahc_handles_1600_turns_quickly: {} clusters in {} ms", summary.len(), elapsed_ms);
+
+        assert_eq!(summary.len(), SPEAKERS);
+        let limit_ms = if cfg!(debug_assertions) { 30_000 } else { 5_000 };
+        assert!(
+            elapsed_ms < limit_ms,
+            "expected < {limit_ms} ms for 1600 turns, got {elapsed_ms} ms"
+        );
     }
 }

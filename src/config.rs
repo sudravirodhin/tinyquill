@@ -183,7 +183,7 @@ impl Default for MeetingsConfig {
             idle_stop_minutes: 15,
             hotkey_enabled: true,
             diarization: true,
-            diarization_threshold: 0.58,
+            diarization_threshold: 0.55,
             min_diarization_ms: 1000,
         }
     }
@@ -636,7 +636,7 @@ mod tests {
         let mut cfg = Config::default();
         assert_eq!(cfg.trailing_ellipsis, TrailingEllipsis::Period);
         assert!(cfg.meetings.diarization);
-        assert!((cfg.meetings.diarization_threshold - 0.58).abs() < 1e-4);
+        assert!((cfg.meetings.diarization_threshold - 0.55).abs() < 1e-4);
         assert_eq!(cfg.meetings.min_diarization_ms, 1000);
 
         cfg.trailing_ellipsis = TrailingEllipsis::Strip;

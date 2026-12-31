@@ -200,6 +200,7 @@ pub struct MeetingRecorder {
     target_label: String,
     output_path: PathBuf,
     mic_sub_id: SubscriberId,
+    mic_detached: bool,
     loopback: Option<LoopbackCapture>,
     mic_tx: Option<Sender<AudioChunk>>,
     mic_asr_handle: Option<JoinHandle<()>>,
@@ -357,6 +358,7 @@ impl MeetingRecorder {
             target_label,
             output_path,
             mic_sub_id,
+            mic_detached: false,
             loopback,
             mic_tx: Some(mic_tx),
             mic_asr_handle: Some(mic_asr_handle),
@@ -374,9 +376,17 @@ impl MeetingRecorder {
         &self.output_path
     }
 
-    /// Stop both capture streams, drain final ASR commits, and atomically rewrite the sorted `.md`.
-    pub fn stop(mut self, mic: &MicCapture) -> Result<PathBuf, String> {
-        mic.unsubscribe(self.mic_sub_id);
+    /// Unsubscribe from the mic stream and close `mic_tx` so finalization can run off the UI thread.
+    pub fn detach_mic(&mut self, mic: &MicCapture) {
+        if !self.mic_detached {
+            mic.unsubscribe(self.mic_sub_id);
+            drop(self.mic_tx.take());
+            self.mic_detached = true;
+        }
+    }
+
+    /// Stop loopback capture, drain final ASR commits, and atomically rewrite the sorted `.md`.
+    pub fn finish_stop(mut self) -> Result<PathBuf, String> {
         drop(self.mic_tx.take());
         if let Some(mut lb) = self.loopback.take() {
             lb.stop();
@@ -395,6 +405,13 @@ impl MeetingRecorder {
         } else {
             Ok(self.output_path.clone())
         }
+    }
+
+    /// Stop both capture streams, drain final ASR commits, and atomically rewrite the sorted `.md`.
+    #[cfg_attr(windows, allow(dead_code))]
+    pub fn stop(mut self, mic: &MicCapture) -> Result<PathBuf, String> {
+        self.detach_mic(mic);
+        self.finish_stop()
     }
 }
 

@@ -1742,7 +1742,7 @@ source = "git+https://github.com/dkaraush/tinyasr.git?rev=c2e03f26442ab2e4b9e14c
 
 [[package]]
 name = "tinyquill"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "cpal",

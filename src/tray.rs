@@ -62,6 +62,25 @@ fn wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
 }
 
+pub struct TrayMenuSnapshot {
+    pub hwnd: HWND,
+    pub status_line: String,
+    pub is_recording: bool,
+    pub models_ready: bool,
+    pub meeting_active_label: Option<String>,
+    pub meeting_finalizing: bool,
+    pub audio_apps: Vec<AudioAppTarget>,
+    pub recent_meetings: Vec<PathBuf>,
+    pub has_last_meeting_speakers: bool,
+    pub warm_pre_roll: bool,
+    pub earcons_enabled: bool,
+    pub startup_enabled: bool,
+    pub pill_position: PillPosition,
+    pub recent: Vec<HistoryEntry>,
+    pub suggestions: Vec<PendingSuggestion>,
+    pub last_autofix: Option<AutoFix>,
+}
+
 pub struct TrayIcon {
     hwnd: HWND,
     icons: [HICON; 6],
@@ -117,33 +136,16 @@ impl TrayIcon {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn show_menu(
-        &self,
-        status_line: &str,
-        is_recording: bool,
-        models_ready: bool,
-        meeting_active_label: Option<&str>,
-        audio_apps: &[AudioAppTarget],
-        recent_meetings: &[PathBuf],
-        has_last_meeting_speakers: bool,
-        warm_pre_roll: bool,
-        earcons_enabled: bool,
-        startup_enabled: bool,
-        pill_position: PillPosition,
-        recent: &[&HistoryEntry],
-        suggestions: &[PendingSuggestion],
-        last_autofix: Option<&AutoFix>,
-    ) -> Option<usize> {
+    pub fn show_menu_popup(snap: &TrayMenuSnapshot) -> Option<usize> {
         unsafe {
             let menu = CreatePopupMenu().ok()?;
             let _ = AppendMenuW(
                 menu,
                 MF_STRING | MF_DISABLED | MF_GRAYED,
                 0,
-                PCWSTR(wide(status_line).as_ptr()),
+                PCWSTR(wide(&snap.status_line).as_ptr()),
             );
-            let toggle_label = if is_recording {
+            let toggle_label = if snap.is_recording {
                 "Stop Dictation"
             } else {
                 "Start Dictation"
@@ -155,7 +157,7 @@ impl TrayIcon {
                 PCWSTR(wide(toggle_label).as_ptr()),
             );
 
-            if let Some(active_label) = meeting_active_label {
+            if let Some(ref active_label) = snap.meeting_active_label {
                 let stop_label = format!("Stop Meeting Recording ({active_label})");
                 let _ = AppendMenuW(
                     menu,
@@ -163,13 +165,20 @@ impl TrayIcon {
                     CMD_STOP_MEETING,
                     PCWSTR(wide(&stop_label).as_ptr()),
                 );
+            } else if snap.meeting_finalizing {
+                let _ = AppendMenuW(
+                    menu,
+                    MF_STRING | MF_DISABLED | MF_GRAYED,
+                    0,
+                    PCWSTR(wide("Finalizing meeting...").as_ptr()),
+                );
             } else if let Ok(sub) = CreatePopupMenu() {
-                let item_flags = if models_ready {
+                let item_flags = if snap.models_ready {
                     MF_STRING
                 } else {
                     MF_STRING | MF_DISABLED | MF_GRAYED
                 };
-                if audio_apps.is_empty() {
+                if snap.audio_apps.is_empty() {
                     let _ = AppendMenuW(
                         sub,
                         MF_STRING | MF_DISABLED | MF_GRAYED,
@@ -177,7 +186,7 @@ impl TrayIcon {
                         PCWSTR(wide("(no active audio apps)").as_ptr()),
                     );
                 } else {
-                    for (i, app) in audio_apps.iter().take(30).enumerate() {
+                    for (i, app) in snap.audio_apps.iter().take(30).enumerate() {
                         let suffix = if app.active { " (Active)" } else { "" };
                         let label = format!("{}{}", app.label, suffix);
                         let _ = AppendMenuW(
@@ -204,7 +213,7 @@ impl TrayIcon {
             }
 
             if let Ok(sub) = CreatePopupMenu() {
-                if recent_meetings.is_empty() {
+                if snap.recent_meetings.is_empty() {
                     let _ = AppendMenuW(
                         sub,
                         MF_STRING | MF_DISABLED | MF_GRAYED,
@@ -212,7 +221,7 @@ impl TrayIcon {
                         PCWSTR(wide("(no transcripts yet)").as_ptr()),
                     );
                 } else {
-                    for (i, path) in recent_meetings.iter().take(10).enumerate() {
+                    for (i, path) in snap.recent_meetings.iter().take(10).enumerate() {
                         let name = path
                             .file_name()
                             .and_then(|s| s.to_str())
@@ -240,7 +249,7 @@ impl TrayIcon {
                 );
             }
 
-            if has_last_meeting_speakers {
+            if snap.has_last_meeting_speakers {
                 let _ = AppendMenuW(
                     menu,
                     MF_STRING,
@@ -252,7 +261,7 @@ impl TrayIcon {
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
             let pre_roll_flags = MF_STRING
-                | if warm_pre_roll {
+                | if snap.warm_pre_roll {
                     MF_CHECKED
                 } else {
                     MF_UNCHECKED
@@ -265,7 +274,7 @@ impl TrayIcon {
             );
 
             let earcon_flags = MF_STRING
-                | if earcons_enabled {
+                | if snap.earcons_enabled {
                     MF_CHECKED
                 } else {
                     MF_UNCHECKED
@@ -278,7 +287,7 @@ impl TrayIcon {
             );
 
             let startup_flags = MF_STRING
-                | if startup_enabled {
+                | if snap.startup_enabled {
                     MF_CHECKED
                 } else {
                     MF_UNCHECKED
@@ -293,7 +302,7 @@ impl TrayIcon {
             if let Ok(sub) = CreatePopupMenu() {
                 for (i, pos) in PillPosition::ALL.iter().enumerate() {
                     let flags = MF_STRING
-                        | if *pos == pill_position {
+                        | if *pos == snap.pill_position {
                             MF_CHECKED
                         } else {
                             MF_UNCHECKED
@@ -313,7 +322,7 @@ impl TrayIcon {
                 );
             }
 
-            let copy_flags = if recent.is_empty() {
+            let copy_flags = if snap.recent.is_empty() {
                 MF_STRING | MF_DISABLED | MF_GRAYED
             } else {
                 MF_STRING
@@ -326,7 +335,7 @@ impl TrayIcon {
             );
 
             if let Ok(sub) = CreatePopupMenu() {
-                if recent.is_empty() {
+                if snap.recent.is_empty() {
                     let _ = AppendMenuW(
                         sub,
                         MF_STRING | MF_DISABLED | MF_GRAYED,
@@ -334,7 +343,7 @@ impl TrayIcon {
                         PCWSTR(wide("(empty)").as_ptr()),
                     );
                 } else {
-                    for (i, entry) in recent.iter().take(10).enumerate() {
+                    for (i, entry) in snap.recent.iter().take(10).enumerate() {
                         let snippet: String = entry.text.chars().take(48).collect();
                         let label = if entry.text.chars().count() > 48 {
                             format!("{snippet}...")
@@ -358,7 +367,7 @@ impl TrayIcon {
             }
 
             if let Ok(sub) = CreatePopupMenu() {
-                if suggestions.is_empty() {
+                if snap.suggestions.is_empty() {
                     let _ = AppendMenuW(
                         sub,
                         MF_STRING | MF_DISABLED | MF_GRAYED,
@@ -366,7 +375,7 @@ impl TrayIcon {
                         PCWSTR(wide("(no suggestions)").as_ptr()),
                     );
                 } else {
-                    for (i, item) in suggestions.iter().take(10).enumerate() {
+                    for (i, item) in snap.suggestions.iter().take(10).enumerate() {
                         let label = if item.heard.eq_ignore_ascii_case(&item.suggested) {
                             format!(
                                 "Add to Dictionary: \"{}\" ({}x)",
@@ -393,7 +402,7 @@ impl TrayIcon {
                     CMD_SCAN_HISTORY,
                     PCWSTR(wide("Scan History for Suggestions").as_ptr()),
                 );
-                let dismiss_flags = if suggestions.is_empty() {
+                let dismiss_flags = if snap.suggestions.is_empty() {
                     MF_STRING | MF_DISABLED | MF_GRAYED
                 } else {
                     MF_STRING
@@ -404,7 +413,7 @@ impl TrayIcon {
                     CMD_DISMISS_SUGGESTIONS,
                     PCWSTR(wide("Dismiss All Suggestions").as_ptr()),
                 );
-                let title = format!("Suggestions ({})", suggestions.len());
+                let title = format!("Suggestions ({})", snap.suggestions.len());
                 let _ = AppendMenuW(
                     menu,
                     MF_POPUP,
@@ -413,7 +422,7 @@ impl TrayIcon {
                 );
             }
 
-            if let Some(af) = last_autofix {
+            if let Some(ref af) = snap.last_autofix {
                 let label = format!("Ignore Last Auto-Fix: \"{}\"", af.heard);
                 let _ = AppendMenuW(
                     menu,
@@ -457,14 +466,14 @@ impl TrayIcon {
 
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
-            let _ = SetForegroundWindow(self.hwnd);
+            let _ = SetForegroundWindow(snap.hwnd);
             let chosen = TrackPopupMenu(
                 menu,
                 TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
                 pt.x,
                 pt.y,
                 0,
-                self.hwnd,
+                snap.hwnd,
                 None,
             );
             let _ = DestroyMenu(menu);

@@ -1,4 +1,11 @@
-A lightweight, native Rust, 100% offline dictation and meeting-transcription app powered by [tinyasr](https://github.com/dkaraush/tinyasr) (zero Electron, zero WebView, zero cloud telemetry). All three platform builds are compiled and unit-tested with `RUSTFLAGS=-D warnings` in GitHub Actions.
+A free, no-frills, native Rust, 100% offline dictation and meeting-transcription app with speaker diarization powered by [tinyasr](https://github.com/dkaraush/tinyasr) (zero subscriptions, zero Electron/WebView, zero cloud telemetry, open source for inspection). All three platform builds are compiled and unit-tested with `RUSTFLAGS=-D warnings` in GitHub Actions.
+
+## What's New in v0.1.1
+
+- **Fast two-stage centroid-linkage speaker diarization:** Replaces pairwise average-linkage clustering ($O(N^3 \cdot D)$) with a maintained-matrix $O(N^2)$ centroid-linkage AHC pass, cutting finalization for 3-hour meetings from minutes to under a second.
+- **Much cleaner speaker labels on group calls:** Lowers default `diarization_threshold` from `0.58` to `0.55`, adaptively selects major speakers while preserving all saved voiceprints in `speakers.json`, softly absorbs nearby noisy fragments into frozen Stage-1 centroids (no centroid drift), and routes remaining unconfident 1–2 turn clips through 3 s inheritance / app-label fallback instead of spawning hundreds of singleton speakers.
+- **Non-blocking Meeting Mode finalization:** Moves `MeetingRecorder::stop()` onto a background worker thread with a `"Finalizing meeting..."` indicator (still joins cleanly on `Quit` / window close so transcripts are never truncated).
+- **Fixed tray-menu re-entrancy crash (`0xc0000409`):** Releases `APP`'s `RefCell` borrow before `TrackPopupMenu` pumps nested Win32 messages and guards against concurrent menu opens.
 
 ## Downloads
 
