@@ -14,21 +14,22 @@ use crate::overlay::{OverlayPill, PillState};
 use crate::paste;
 use crate::speakers::{self, LabelFileWatcher, LastMeetingSpeakers, SpeakerStore};
 use crate::startup;
+use crate::teach_ui;
 use crate::tray::{
     TrayIcon, TrayMenuSnapshot, TrayState, CMD_COPY_LAST, CMD_DISMISS_SUGGESTIONS,
     CMD_IGNORE_LAST_AUTOFIX, CMD_LABEL_LAST_SPEAKERS, CMD_MEETING_APP_BASE,
     CMD_MEETING_SYSTEM_AUDIO, CMD_OPEN_CONFIG, CMD_OPEN_DICTIONARY, CMD_OPEN_LOG,
     CMD_OPEN_MEETINGS_DIR, CMD_OPEN_MODELS, CMD_PILL_POS_BASE, CMD_QUIT, CMD_RECENT_BASE,
     CMD_RECENT_MEETING_BASE, CMD_SCAN_HISTORY, CMD_STOP_MEETING, CMD_SUGGESTION_BASE,
-    CMD_TOGGLE_DICTATION, CMD_TOGGLE_EARCONS, CMD_TOGGLE_PRE_ROLL, CMD_TOGGLE_STARTUP,
-    WM_TRAY_ICON,
+    CMD_TEACH_WORD, CMD_TOGGLE_DICTATION, CMD_TOGGLE_EARCONS, CMD_TOGGLE_PRE_ROLL,
+    CMD_TOGGLE_STARTUP, WM_TRAY_ICON,
 };
 use std::cell::{Cell, RefCell};
 use std::ffi::OsStr;
 use std::fs;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -66,6 +67,10 @@ enum AppEvent {
         pending_target: LoopbackTarget,
         result: Result<Arc<SpeakerEmbedder>, String>,
     },
+    TeachSaved {
+        term: String,
+        added_lines: usize,
+    },
 }
 
 enum SessionState {
@@ -98,7 +103,7 @@ struct AppState {
     last_autofix: Option<AutoFix>,
     history: HistoryStore,
     earcons: Arc<EarconPlayer>,
-    mic: MicCapture,
+    mic: Arc<MicCapture>,
     hotkey: HotkeyHook,
     overlay: OverlayPill,
     tray: TrayIcon,
@@ -112,6 +117,9 @@ struct AppState {
     toast_gen: u64,
     cached_audio_apps: Vec<AudioAppTarget>,
     cached_recent_meetings: Vec<PathBuf>,
+    teach_open: Arc<AtomicBool>,
+    teach_recording: Arc<AtomicBool>,
+    teach_hwnd: Arc<AtomicIsize>,
     session: SessionState,
     next_session_id: u64,
     event_tx: Sender<AppEvent>,
@@ -202,7 +210,7 @@ fn run_tray_app() -> Result<(), String> {
     overlay.update(PillState::Downloading, "Loading TinyASR models...");
 
     let (event_tx, event_rx) = mpsc::channel();
-    let mic = MicCapture::new(cfg.mic_mode, cfg.pre_roll_ms);
+    let mic = Arc::new(MicCapture::new(cfg.mic_mode, cfg.pre_roll_ms));
 
     let wake_tx = event_tx.clone();
     let hwnd_raw = hwnd.0 as isize;
@@ -264,6 +272,9 @@ fn run_tray_app() -> Result<(), String> {
             toast_gen: 0,
             cached_audio_apps: Vec::new(),
             cached_recent_meetings: Vec::new(),
+            teach_open: Arc::new(AtomicBool::new(false)),
+            teach_recording: Arc::new(AtomicBool::new(false)),
+            teach_hwnd: Arc::new(AtomicIsize::new(0)),
             session: SessionState::Idle,
             next_session_id: 1,
             event_tx,
@@ -311,6 +322,7 @@ unsafe extern "system" fn main_wnd_proc(
                 if let Ok(mut borrow) = cell.try_borrow_mut()
                     && let Some(app) = borrow.as_mut()
                 {
+                    teach_ui::close_if_open(&app.teach_hwnd);
                     stop_meeting_sync(app);
                 }
             });
@@ -496,6 +508,24 @@ fn drain_events() {
                     }
                     start_meeting_with_embedder(app, pending_target, embedder);
                 }
+                AppEvent::TeachSaved { term, added_lines } => {
+                    if let Err(e) = app.dict_mgr.force_reload(app.cfg_mgr.current()) {
+                        tracing::warn!("failed to reload dictionary after teach save: {e}");
+                    } else {
+                        app.suggestions.prune_known(&app.dict_mgr.current());
+                    }
+                    tracing::info!(
+                        "taught dictionary word \"{term}\" ({added_lines} new line(s))"
+                    );
+                    if matches!(app.session, SessionState::Idle) {
+                        let msg = if added_lines > 0 {
+                            format!("Taught \"{term}\" (+{added_lines} to dictionary)")
+                        } else {
+                            format!("Saved \"{term}\" (already in dictionary)")
+                        };
+                        show_meeting_toast(app, msg);
+                    }
+                }
             }
         }
     });
@@ -504,6 +534,11 @@ fn drain_events() {
 fn handle_hotkey_action(app: &mut AppState, action: HotkeyAction) {
     match action {
         HotkeyAction::StartDictation { hands_free } => {
+            if app.teach_recording.load(Ordering::Relaxed) {
+                app.hotkey.notify_manual_stop();
+                tracing::info!("ignored dictation hotkey while Teach Word is recording");
+                return;
+            }
             if let SessionState::TailHold { id, .. } = app.session {
                 finalize_session(app, id);
             }
@@ -1178,6 +1213,33 @@ fn show_tray_menu() {
                     let _ = paste::copy_to_clipboard(&entry.text);
                 }
             }
+            CMD_TEACH_WORD => {
+                if app.teach_open.load(Ordering::Relaxed) {
+                    teach_ui::focus_existing(&app.teach_hwnd);
+                } else if let Some(models) = app.models.as_ref().map(Arc::clone) {
+                    if app.dict_mgr.reload_if_changed(app.cfg_mgr.current()) {
+                        app.suggestions.prune_known(&app.dict_mgr.current());
+                    }
+                    let h_raw = app.hwnd.0 as isize;
+                    let tx_saved = app.event_tx.clone();
+                    teach_ui::open_teach_dialog(teach_ui::TeachDialogParams {
+                        models,
+                        mic: Arc::clone(&app.mic),
+                        earcons: Arc::clone(&app.earcons),
+                        dictionary_path: app.dict_mgr.path().to_path_buf(),
+                        existing_dict: app.dict_mgr.current(),
+                        language: app.cfg_mgr.current().language.clone(),
+                        hotword_score: app.cfg_mgr.current().hotword_score,
+                        open_flag: Arc::clone(&app.teach_open),
+                        recording_flag: Arc::clone(&app.teach_recording),
+                        hwnd_slot: Arc::clone(&app.teach_hwnd),
+                        on_saved: Box::new(move |term, added_lines| {
+                            let h = HWND(h_raw as *mut _);
+                            post_event(h, &tx_saved, AppEvent::TeachSaved { term, added_lines });
+                        }),
+                    });
+                }
+            }
             CMD_OPEN_DICTIONARY => {
                 open_with_shell(app.dict_mgr.path());
             }
@@ -1238,6 +1300,7 @@ fn show_tray_menu() {
                 open_with_shell(&app.models_dir);
             }
             CMD_QUIT => {
+                teach_ui::close_if_open(&app.teach_hwnd);
                 stop_meeting_sync(app);
                 unsafe {
                     PostQuitMessage(0);

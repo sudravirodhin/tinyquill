@@ -42,6 +42,7 @@ pub const CMD_STOP_MEETING: usize = 1014;
 pub const CMD_OPEN_MEETINGS_DIR: usize = 1015;
 pub const CMD_MEETING_SYSTEM_AUDIO: usize = 1016;
 pub const CMD_LABEL_LAST_SPEAKERS: usize = 1017;
+pub const CMD_TEACH_WORD: usize = 1018;
 pub const CMD_RECENT_BASE: usize = 2000;
 pub const CMD_SUGGESTION_BASE: usize = 2100;
 pub const CMD_PILL_POS_BASE: usize = 2200;
@@ -433,6 +434,17 @@ impl TrayIcon {
             }
 
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            let teach_flags = if snap.models_ready {
+                MF_STRING
+            } else {
+                MF_STRING | MF_DISABLED | MF_GRAYED
+            };
+            let _ = AppendMenuW(
+                menu,
+                teach_flags,
+                CMD_TEACH_WORD,
+                PCWSTR(wide("Teach Word...").as_ptr()),
+            );
             let _ = AppendMenuW(
                 menu,
                 MF_STRING,

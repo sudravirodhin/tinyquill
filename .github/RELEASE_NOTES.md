@@ -1,11 +1,10 @@
 A free, no-frills, native Rust, 100% offline dictation and meeting-transcription app with speaker diarization powered by [tinyasr](https://github.com/dkaraush/tinyasr) (zero subscriptions, zero Electron/WebView, zero cloud telemetry, open source for inspection). All three platform builds are compiled and unit-tested with `RUSTFLAGS=-D warnings` in GitHub Actions.
 
-## What's New in v0.1.1
+## What's New in v0.2.0
 
-- **Fast two-stage centroid-linkage speaker diarization:** Replaces pairwise average-linkage clustering ($O(N^3 \cdot D)$) with a maintained-matrix $O(N^2)$ centroid-linkage AHC pass, cutting finalization for 3-hour meetings from minutes to under a second.
-- **Much cleaner speaker labels on group calls:** Lowers default `diarization_threshold` from `0.58` to `0.55`, adaptively selects major speakers while preserving all saved voiceprints in `speakers.json`, softly absorbs nearby noisy fragments into frozen Stage-1 centroids (no centroid drift), and routes remaining unconfident 1–2 turn clips through 3 s inheritance / app-label fallback instead of spawning hundreds of singleton speakers.
-- **Non-blocking Meeting Mode finalization:** Moves `MeetingRecorder::stop()` onto a background worker thread with a `"Finalizing meeting..."` indicator (still joins cleanly on `Quit` / window close so transcripts are never truncated).
-- **Fixed tray-menu re-entrancy crash (`0xc0000409`):** Releases `APP`'s `RefCell` borrow before `TrackPopupMenu` pumps nested Win32 messages and guards against concurrent menu opens.
+- **Teach Word (3-take spoken pronunciation trainer):** Right-click the Windows tray icon → **Teach Word...** (or run `tinyquill --teach [word]` on Windows, macOS, and Linux) to record up to 3 spoken takes of a tricky word. Each take auto-stops on pause, supports an optional `"Check <word> later"` in-sentence Take 3, decodes both **with** the target hotword (prioritized inside the 64-hotword cap) and **without** it, warns on short or common English words, and saves deduplicated rules straight into hot-reloading `dictionary.txt`.
+- **Spoken-alias phonetic matching:** Taught `from => to` aliases (`>= 5` characters) now participate in conservative fuzzy/phonetic matching and suggestions to catch unseen ASR spelling variants while keeping short aliases exact-only.
+- **Zero new dependencies & OS-agnostic core:** Native Win32 dialog on Windows; pure-Rust interactive terminal flow on macOS, Linux, and Windows.
 
 ## Downloads
 
@@ -22,7 +21,7 @@ A free, no-frills, native Rust, 100% offline dictation and meeting-transcription
 2. Double-click `tinyquill.exe`. Because binaries are currently unsigned, Windows SmartScreen may show *"Windows protected your PC"* — click **More info → Run anyway**.
 3. On first launch, TinyQuill automatically downloads its offline speech models (~40 MB total) to `%LOCALAPPDATA%\tinyquill\models\`. Meeting Mode speaker diarization lazily downloads an additional ~25 MB ONNX model the first time you record a meeting.
 4. **Dictate:** Hold `Ctrl+Win` to speak and release to paste at cursor (quick double-tap locks hands-free mode; `Esc` cancels).
-5. **Meeting Mode:** Press `Ctrl+Alt+M` or right-click the system tray icon → **Record Meeting** to capture a single app plus your microphone into chronological Markdown. Right-click the tray icon for hotkeys, **Start with Windows**, **Dictionary**, and **Label Last Meeting Speakers**.
+5. **Meeting Mode:** Press `Ctrl+Alt+M` or right-click the system tray icon → **Record Meeting** to capture a single app plus your microphone into chronological Markdown. Right-click the tray icon for hotkeys, **Start with Windows**, **Teach Word...**, **Dictionary**, and **Label Last Meeting Speakers**.
 
 ## macOS (Apple Silicon) & Linux Quick Start (Experimental)
 
@@ -47,7 +46,7 @@ See `EXPERIMENTAL.md` for global shortcut bindings (Shortcuts/Raycast/Hammerspoo
 - **100% offline speech-to-text:** `TelegramMessenger/TinyASR` (`en-ru-uk.tzf.gz`), Silero VAD, and optional `tinypar.tpar` paragraphing.
 - **Instant-ready dictation:** Warm 300 ms RAM pre-roll, automatic WASAPI stream recovery across headset switches and sleep/wake, and configurable `tail_hold_ms`.
 - **Clipboard-safe paste modes:** Default clipboard snapshot/restore with `Ctrl+V`, or optional `[paste] method = "type_unicode"` (`SendInput`) so copied images/files stay intact.
-- **Custom dictionary & suggestions:** Hot-reloading `dictionary.txt` (plain words, `heard => Canonical`, `!ignore`), conservative fuzzy/phonetic matching, and `--scan-suggestions` / tray **Suggestions**.
+- **Custom dictionary, Teach Word & suggestions:** Hot-reloading `dictionary.txt` (plain words, `heard => Canonical`, `!ignore`), **Teach Word...** / `--teach [word]` 3-take pronunciation trainer, conservative fuzzy/phonetic matching across canonical words and taught aliases, and `--scan-suggestions` / tray **Suggestions**.
 - **Trailing ellipsis control:** Configurable `trailing_ellipsis = "period" | "strip" | "keep"` in `config.toml` (auto hot-reloads and cleans live previews).
 - **Per-app Windows Meeting Mode & offline speaker diarization:** Native WASAPI Process Loopback captures a single app without virtual audio cables, running dual concurrent streams into Markdown. Pure-Rust `tract-onnx` + WeSpeaker ResNet34-LM (~25 MB lazy download; zero DLLs, zero audio saved) labels speakers live, refines with AHC on stop, and saves only frozen float voiceprints in `speakers.json`.
 - **Experimental macOS & Linux CLI / IPC daemon:** Interactive `--dictate`, bindable `--daemon` / `--toggle` / `--cancel` / `--status`, and `--record-meeting --mic-only` (plus experimental PipeWire/PulseAudio loopback on Linux).

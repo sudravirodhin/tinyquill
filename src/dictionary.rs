@@ -31,6 +31,8 @@ pub struct ExplicitRule {
     pub from_tokens: Vec<String>,
     pub from_raw: String,
     pub to: String,
+    pub from_compact: String,
+    pub from_phonetic: String,
 }
 
 #[derive(Debug, Clone)]
@@ -106,6 +108,40 @@ impl Dictionary {
             .take(MAX_DECODER_HOTWORDS)
             .map(|c| c.text.clone())
             .collect()
+    }
+
+    /// Up to 64 unique hotwords, placing `extra_first` at slot 0 (if provided) and excluding `exclude`.
+    pub fn decoder_hotwords_with_priority(
+        &self,
+        extra_first: Option<&str>,
+        exclude: Option<&str>,
+    ) -> Vec<String> {
+        let mut out = Vec::with_capacity(MAX_DECODER_HOTWORDS);
+        let mut seen: HashSet<String> = HashSet::new();
+        let excl_lower = exclude
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
+
+        if let Some(extra) = extra_first.map(str::trim).filter(|s| !s.is_empty()) {
+            let key = extra.to_lowercase();
+            if excl_lower.as_deref() != Some(key.as_str()) {
+                seen.insert(key);
+                out.push(extra.to_string());
+            }
+        }
+
+        for canon in &self.canonical {
+            if out.len() >= MAX_DECODER_HOTWORDS {
+                break;
+            }
+            let key = canon.text.to_lowercase();
+            if excl_lower.as_deref() == Some(key.as_str()) || !seen.insert(key) {
+                continue;
+            }
+            out.push(canon.text.clone());
+        }
+        out
     }
 
     pub fn is_ignored(&self, phrase: &str) -> bool {
@@ -187,7 +223,7 @@ impl Dictionary {
         let mut out_b = String::with_capacity(after_cfg.len());
         let mut idx = 0;
         while idx < tokens.len() {
-            let mut matched: Option<(usize, &CanonicalEntry, bool)> = None;
+            let mut matched: Option<(usize, &str, bool)> = None;
             let max_span = (tokens.len() - idx).min(3);
             for span in (1..=max_span).rev() {
                 if span > 1 && has_internal_barrier(&tokens[idx..idx + span]) {
@@ -224,13 +260,13 @@ impl Dictionary {
                 {
                     continue;
                 }
-                if let Some((canon, is_autofix)) = self.find_fuzzy_match(&heard_display, &heard_compact, span) {
-                    matched = Some((span, canon, is_autofix));
+                if let Some((target_text, is_autofix)) = self.find_fuzzy_match(&heard_display, &heard_compact, span) {
+                    matched = Some((span, target_text, is_autofix));
                     break;
                 }
             }
 
-            if let Some((span, canon, is_autofix)) = matched {
+            if let Some((span, target_text, is_autofix)) = matched {
                 let first = &tokens[idx];
                 let last = &tokens[idx + span - 1];
                 let heard = tokens[idx..idx + span]
@@ -241,18 +277,18 @@ impl Dictionary {
                 if is_autofix {
                     out_b.push_str(&first.leading_ws);
                     out_b.push_str(&first.leading_punct);
-                    out_b.push_str(&canon.text);
+                    out_b.push_str(target_text);
                     out_b.push_str(&last.trailing_punct);
                     auto_fixes.push(AutoFix {
                         heard,
-                        replaced_with: canon.text.clone(),
+                        replaced_with: target_text.to_string(),
                     });
                     idx += span;
                     continue;
                 } else {
                     suggestions.push(CandidateSuggestion {
                         heard,
-                        suggested: canon.text.clone(),
+                        suggested: target_text.to_string(),
                     });
                 }
             }
@@ -302,65 +338,116 @@ impl Dictionary {
         heard_display: &str,
         heard_compact: &str,
         span: usize,
-    ) -> Option<(&CanonicalEntry, bool)> {
+    ) -> Option<(&str, bool)> {
         let heard_phon = phonetic_key(heard_display);
         let heard_first = heard_phon.chars().next();
-        let mut best_auto: Option<((usize, usize), &CanonicalEntry)> = None;
-        let mut best_sugg: Option<((usize, usize), &CanonicalEntry)> = None;
+        let mut best_auto: Option<((usize, usize), &str)> = None;
+        let mut best_sugg: Option<((usize, usize), &str)> = None;
 
         for canon in &self.canonical {
-            let clen = canon.compact.len();
-            if clen < 5 {
-                continue;
-            }
-            // Don't let unrelated multi-word spans match a single short word wildly.
-            if span > canon.word_count + 2 {
-                continue;
-            }
-            if heard_compact == canon.compact {
-                let score = (0usize, 0usize);
-                if best_auto.is_none_or(|(b, _)| score < b) {
-                    best_auto = Some((score, canon));
-                }
-                continue;
-            }
-            let canon_first = canon.phonetic.chars().next();
-            let same_onset = heard_first.is_some() && heard_first == canon_first;
-            let th_t_onset = matches!(
-                (heard_first, canon_first),
-                (Some('T'), Some('t')) | (Some('t'), Some('T'))
+            Self::consider_fuzzy_candidate(
+                heard_compact,
+                &heard_phon,
+                heard_first,
+                span,
+                &canon.compact,
+                &canon.phonetic,
+                canon.word_count,
+                &canon.text,
+                &mut best_auto,
+                &mut best_sugg,
             );
-            if !same_onset && !(th_t_onset && clen >= 6) {
-                continue;
-            }
-            let len_diff = (heard_compact.len() as isize - clen as isize).unsigned_abs();
-            if len_diff > 3 {
-                continue;
-            }
-            let raw_dist = levenshtein(heard_compact, &canon.compact);
-            let phon_dist = levenshtein(&heard_phon, &canon.phonetic);
-            let score = (raw_dist, phon_dist);
-
-            if same_onset && clen >= 7 && len_diff <= 1 && raw_dist == 1 && phon_dist <= 1 {
-                if best_auto.is_none_or(|(b, _)| score < b) {
-                    best_auto = Some((score, canon));
-                }
-            } else if (same_onset && (5..=6).contains(&clen) && raw_dist == 1 && phon_dist <= 1)
-                || (same_onset && clen >= 7 && raw_dist == 2 && phon_dist <= 1 && len_diff <= 2)
-                || (clen >= 6 && raw_dist <= 3 && phon_dist <= 1 && len_diff <= 3)
-            {
-                if best_sugg.is_none_or(|(b, _)| score < b) {
-                    best_sugg = Some((score, canon));
-                }
-            }
         }
 
-        if let Some((_, c)) = best_auto {
-            Some((c, true))
-        } else if let Some((_, c)) = best_sugg {
-            Some((c, false))
+        // Also match unseen ASR spelling variants against taught explicit aliases (len >= 5).
+        for rule in &self.explicit_rules {
+            if rule.from_compact.len() < 5 {
+                continue;
+            }
+            if heard_display.eq_ignore_ascii_case(&rule.to)
+                || heard_compact == compact_alpha(&rule.to)
+            {
+                continue;
+            }
+            Self::consider_fuzzy_candidate(
+                heard_compact,
+                &heard_phon,
+                heard_first,
+                span,
+                &rule.from_compact,
+                &rule.from_phonetic,
+                rule.from_tokens.len().max(1),
+                &rule.to,
+                &mut best_auto,
+                &mut best_sugg,
+            );
+        }
+
+        if let Some((_, target)) = best_auto {
+            Some((target, true))
+        } else if let Some((_, target)) = best_sugg {
+            Some((target, false))
         } else {
             None
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn consider_fuzzy_candidate<'a>(
+        heard_compact: &str,
+        heard_phon: &str,
+        heard_first: Option<char>,
+        span: usize,
+        cand_compact: &str,
+        cand_phonetic: &str,
+        cand_word_count: usize,
+        target: &'a str,
+        best_auto: &mut Option<((usize, usize), &'a str)>,
+        best_sugg: &mut Option<((usize, usize), &'a str)>,
+    ) {
+        let clen = cand_compact.len();
+        if clen < 5 {
+            return;
+        }
+        // Don't let unrelated multi-word spans match a single short word wildly.
+        if span > cand_word_count + 2 {
+            return;
+        }
+        if heard_compact == cand_compact {
+            let score = (0usize, 0usize);
+            if best_auto.is_none_or(|(b, _)| score < b) {
+                *best_auto = Some((score, target));
+            }
+            return;
+        }
+        let cand_first = cand_phonetic.chars().next();
+        let same_onset = heard_first.is_some() && heard_first == cand_first;
+        let th_t_onset = matches!(
+            (heard_first, cand_first),
+            (Some('T'), Some('t')) | (Some('t'), Some('T'))
+        );
+        if !same_onset && !(th_t_onset && clen >= 6) {
+            return;
+        }
+        let len_diff = (heard_compact.len() as isize - clen as isize).unsigned_abs();
+        if len_diff > 3 {
+            return;
+        }
+        let raw_dist = levenshtein(heard_compact, cand_compact);
+        let phon_dist = levenshtein(heard_phon, cand_phonetic);
+        let score = (raw_dist, phon_dist);
+
+        if same_onset && clen >= 7 && len_diff <= 1 && raw_dist == 1 && phon_dist <= 1 {
+            if best_auto.is_none_or(|(b, _)| score < b) {
+                *best_auto = Some((score, target));
+            }
+        } else if (same_onset && (5..=6).contains(&clen) && raw_dist == 1 && phon_dist <= 1)
+            || (same_onset && clen >= 7 && raw_dist == 2 && phon_dist <= 1 && len_diff <= 2)
+            || (clen >= 6 && raw_dist <= 3 && phon_dist <= 1 && len_diff <= 3)
+        {
+            if best_sugg.is_none_or(|(b, _)| score < b) {
+                *best_sugg = Some((score, target));
+            }
         }
     }
 }
@@ -393,6 +480,8 @@ pub fn parse_dictionary(text: &str) -> Dictionary {
                         from_tokens,
                         from_raw: from.to_string(),
                         to: to.to_string(),
+                        from_compact: compact_alpha(from),
+                        from_phonetic: phonetic_key(from),
                     });
                 }
                 dict.add_canonical(to);
@@ -420,31 +509,61 @@ fn ensure_dictionary_file(path: &Path) -> Result<(), String> {
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn append_canonical(path: &Path, term: &str) -> Result<(), String> {
     ensure_dictionary_file(path)?;
-    append_unique_line(path, term.trim())
+    let _ = append_unique_line(path, term.trim())?;
+    Ok(())
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn append_mapping(path: &Path, heard: &str, canonical: &str) -> Result<(), String> {
     ensure_dictionary_file(path)?;
     let line = format!("{} => {}", heard.trim(), canonical.trim());
-    append_unique_line(path, &line)
+    let _ = append_unique_line(path, &line)?;
+    Ok(())
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn append_ignore(path: &Path, phrase: &str) -> Result<(), String> {
     ensure_dictionary_file(path)?;
     let line = format!("!{}", phrase.trim());
-    append_unique_line(path, &line)
+    let _ = append_unique_line(path, &line)?;
+    Ok(())
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
-fn append_unique_line(path: &Path, new_line: &str) -> Result<(), String> {
+/// Append a canonical term and any deduplicated `heard => canonical` mappings, returning how many new lines were written.
+pub fn append_teach_entries(
+    path: &Path,
+    canonical: &str,
+    mappings: &[String],
+) -> Result<usize, String> {
+    let target = canonical.trim();
+    if target.is_empty() {
+        return Err("target word cannot be empty".to_string());
+    }
+    ensure_dictionary_file(path)?;
+    let mut added = 0usize;
+    if append_unique_line(path, target)? {
+        added += 1;
+    }
+    for raw_heard in mappings {
+        let heard = raw_heard.trim();
+        if heard.is_empty() || heard.eq_ignore_ascii_case(target) {
+            continue;
+        }
+        let line = format!("{heard} => {target}");
+        if append_unique_line(path, &line)? {
+            added += 1;
+        }
+    }
+    Ok(added)
+}
+
+fn append_unique_line(path: &Path, new_line: &str) -> Result<bool, String> {
     let existing = fs::read_to_string(path).unwrap_or_default();
     if existing
         .lines()
         .any(|l| l.trim().eq_ignore_ascii_case(new_line.trim()))
     {
-        return Ok(());
+        return Ok(false);
     }
     let needs_leading_newline = !existing.is_empty() && !existing.ends_with('\n');
     let mut file = OpenOptions::new()
@@ -456,7 +575,7 @@ fn append_unique_line(path: &Path, new_line: &str) -> Result<(), String> {
         writeln!(file).map_err(|e| format!("failed to write {}: {e}", path.display()))?;
     }
     writeln!(file, "{new_line}").map_err(|e| format!("failed to write {}: {e}", path.display()))?;
-    Ok(())
+    Ok(true)
 }
 
 pub struct DictionaryManager {
@@ -1172,5 +1291,83 @@ mod tests {
         assert_eq!(r3.text, "Check the axis now.");
         assert!(r3.auto_fixes.is_empty());
         assert!(r3.suggestions.is_empty());
+    }
+
+    #[test]
+    fn explicit_alias_phonetic_matching_catches_unseen_variants() {
+        let d = dict_with("shavonne => Siobhan\nnyks => Nyx\n");
+
+        // Exact alias -> autofix via Step A.
+        let r1 = d.process("Ask shavonne later.");
+        assert_eq!(r1.text, "Ask Siobhan later.");
+        assert_eq!(r1.auto_fixes.len(), 1);
+
+        // 1-edit phonetic match on 8-char alias -> autofix to canonical target.
+        let r2 = d.process("Ask shavonn later.");
+        assert_eq!(r2.text, "Ask Siobhan later.");
+        assert_eq!(r2.auto_fixes.len(), 1);
+
+        // 2-edit phonetic match on 8-char alias -> suggestion pointing to canonical target.
+        let r3 = d.process("Ask shavon later.");
+        assert_eq!(r3.text, "Ask shavon later.");
+        assert!(r3.auto_fixes.is_empty());
+        assert_eq!(
+            r3.suggestions,
+            vec![CandidateSuggestion {
+                heard: "shavon".to_string(),
+                suggested: "Siobhan".to_string(),
+            }]
+        );
+
+        // Short alias (< 5 chars) stays exact-only and never fuzzy-matches.
+        let r4 = d.process("Hey nyk, how are you?");
+        assert_eq!(r4.text, "Hey nyk, how are you?");
+        assert!(r4.auto_fixes.is_empty());
+        assert!(r4.suggestions.is_empty());
+    }
+
+    #[test]
+    fn decoder_hotwords_with_priority_respects_order_cap_and_exclusion() {
+        let mut lines = String::new();
+        for i in 0..70 {
+            lines.push_str(&format!("Term{i:02}\n"));
+        }
+        let d = dict_with(&lines);
+
+        let with_extra = d.decoder_hotwords_with_priority(Some("kubectl"), None);
+        assert_eq!(with_extra.len(), MAX_DECODER_HOTWORDS);
+        assert_eq!(with_extra[0], "kubectl");
+        assert!(with_extra.contains(&"Term00".to_string()));
+        assert!(!with_extra.contains(&"Term63".to_string()));
+
+        let without_term = d.decoder_hotwords_with_priority(None, Some("term00"));
+        assert_eq!(without_term.len(), MAX_DECODER_HOTWORDS);
+        assert!(!without_term.iter().any(|w| w.eq_ignore_ascii_case("Term00")));
+        assert!(without_term.contains(&"Term64".to_string()));
+    }
+
+    #[test]
+    fn append_teach_entries_deduplicates_and_reloads_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "tinyquill_teach_dict_{}_{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let dict_path = dir.join("dictionary.txt");
+        let mappings = vec![
+            "cube cuddle".to_string(),
+            "kubectl".to_string(),
+            "  ".to_string(),
+            "Cube Cuddle".to_string(),
+        ];
+        let added1 = append_teach_entries(&dict_path, "kubectl", &mappings).unwrap();
+        assert_eq!(added1, 2);
+        let added2 = append_teach_entries(&dict_path, "kubectl", &mappings).unwrap();
+        assert_eq!(added2, 0);
+
+        let mgr = DictionaryManager::load_or_create(dict_path, &Config::default()).unwrap();
+        let res = mgr.current().process("Run cube cuddle apply.");
+        assert_eq!(res.text, "Run kubectl apply.");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

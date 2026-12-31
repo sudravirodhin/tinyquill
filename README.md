@@ -5,7 +5,7 @@ A free, no-frills, native Rust, 100% offline dictation and meeting-transcription
 ## Quick Start (Download & Run)
 
 ### Windows (Recommended — Full Tray App & Meeting Mode)
-1. Download `tinyquill-v0.1.1-windows-x86_64.zip` (or the latest `*-windows-x86_64.zip`) from [GitHub Releases](https://github.com/sudravirodhin/tinyquill/releases/latest) and extract it.
+1. Download `tinyquill-v0.2.0-windows-x86_64.zip` (or the latest `*-windows-x86_64.zip`) from [GitHub Releases](https://github.com/sudravirodhin/tinyquill/releases/latest) and extract it.
 2. Double-click `tinyquill.exe`. Because binaries are currently unsigned, Windows SmartScreen may show *"Windows protected your PC"* — click **More info → Run anyway**.
 3. On first launch, TinyQuill automatically downloads its offline speech models (~40 MB total) to `%LOCALAPPDATA%\tinyquill\models\`. Meeting Mode speaker diarization lazily downloads an additional ~25 MB ONNX model the first time you record a meeting.
 4. Hold `Ctrl+Win` to dictate and release to paste (quick double-tap for hands-free; `Esc` cancels). Right-click the system tray icon for hotkeys, **Start with Windows**, **Dictionary**, and **Record Meeting** (`Ctrl+Alt+M`).
@@ -22,7 +22,7 @@ A free, no-frills, native Rust, 100% offline dictation and meeting-transcription
 - **Clipboard-safe paste modes:** Default clipboard snapshot/restore + `Ctrl+V`, or optional `[paste] method = "type_unicode"` (`SendInput` with `KEYEVENTF_UNICODE`) so images or copied files on your clipboard are never touched.
 - **Trailing ellipsis control:** Configurable `trailing_ellipsis = "period"` *(default)* | `"strip"` | `"keep"` in `config.toml` (auto hot-reloads; live preview strips pause `...` whenever mode is `"period"` or `"strip"`).
 - **Floating live overlay pill:** Click-through, non-focus-stealing topmost pill positioned on the active monitor with 6 anchor presets (`Bottom Center`, `Top Center`, and all four corners) and a trailing live word preview (`… most recent words`) snapped to word boundaries.
-- **Custom dictionary & suggestions:** Auto-reloading `dictionary.txt` (canonical hotwords, `heard => Canonical` mappings, `!ignore` rules), conservative fuzzy/phonetic matching with span-swallowing and onset safeguards, 1-click tray **Suggestions**, and **Ignore Last Auto-Fix**.
+- **Custom dictionary, Teach Word & suggestions:** Auto-reloading `dictionary.txt` (canonical hotwords, `heard => Canonical` mappings, `!ignore` rules), **Teach Word...** 3-take spoken pronunciation trainer (native tray dialog + `--teach [word]` CLI with dual hotword/raw `tinyasr` passes and collision warnings), conservative fuzzy/phonetic matching across both canonical words and taught aliases, 1-click tray **Suggestions**, and **Ignore Last Auto-Fix**.
 - **Daily-driver controls:** **Start with Windows** tray toggle (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, no admin required), live `config.toml` hot-reload, **Open Log File**, and local JSONL transcript history.
 
 ### Per-App Meeting Mode (`Ctrl+Alt+M` / `Record Meeting >`)
@@ -50,6 +50,7 @@ A free, no-frills, native Rust, 100% offline dictation and meeting-transcription
 - `tinyquill.exe --download-models [--with-diarization]` — download and unpack models to `%LOCALAPPDATA%\tinyquill\models\` (optionally include speaker-embedding model)
 - `tinyquill.exe --transcribe-wav <path>` — transcribe a WAV file verbatim and print latency/RTF
 - `tinyquill.exe --scan-suggestions` — scan `history.jsonl` against `dictionary.txt` for near-miss suggestions
+- `tinyquill.exe --teach [word]` — record up to 3 spoken takes to teach a word's pronunciation into `dictionary.txt`
 - `tinyquill.exe --list-audio-apps` — list active WASAPI render audio sessions detected for Meeting Mode
 - `tinyquill.exe --label-speaker "<Speaker 1>" "<Name>"` — save voiceprint from the last meeting and rewrite labels in its `.md`
 - `tinyquill.exe --enroll-speaker "<Name>" <path.wav>` — enroll a speaker voiceprint from a WAV sample

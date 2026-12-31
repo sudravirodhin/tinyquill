@@ -116,7 +116,7 @@ fn asr_worker_main(models: Arc<tinyasr::Models>, rx: Receiver<WorkerCommand>) {
     }
 }
 
-fn apply_events(
+pub(crate) fn apply_events(
     events: Vec<tinyasr::Event>,
     committed: &mut Vec<tinyasr::Word>,
     open: &mut Vec<tinyasr::Word>,
@@ -214,6 +214,42 @@ fn run_session(models: &Arc<tinyasr::Models>, job: DictationJob) {
         }),
         elapsed_ms,
     );
+}
+
+/// Transcribe in-memory 16 kHz mono samples with explicit hotwords and return raw ASR text
+/// (skipping `dictionary.process()`), appending 320 ms of silence so short clips flush cleanly.
+pub fn transcribe_samples_raw(
+    models: &tinyasr::Models,
+    lang: &str,
+    samples_16k: &[f32],
+    hotwords: &[String],
+    hotword_score: f32,
+) -> Result<String, String> {
+    if samples_16k.is_empty() {
+        return Ok(String::new());
+    }
+    let mut session = tinyasr::Session::new(models, lang, tinyasr::Options::default())
+        .map_err(|e| format!("tinyasr Session::new failed: {e}"))?;
+    if !hotwords.is_empty() {
+        let refs: Vec<&str> = hotwords.iter().map(String::as_str).collect();
+        session.set_context_phrases(&refs, hotword_score);
+    }
+
+    let mut committed = Vec::new();
+    let mut open = Vec::new();
+    let mut tail = Vec::new();
+
+    for chunk in samples_16k.chunks(3200) {
+        let events = session.push(chunk);
+        apply_events(events, &mut committed, &mut open, &mut tail);
+    }
+    let silence = [0.0f32; 5120];
+    let sil_events = session.push(&silence);
+    apply_events(sil_events, &mut committed, &mut open, &mut tail);
+    let finish_events = session.finish();
+    apply_events(finish_events, &mut committed, &mut open, &mut tail);
+
+    Ok(join_words(&committed).trim().to_string())
 }
 
 #[derive(Debug)]

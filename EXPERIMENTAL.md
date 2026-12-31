@@ -11,6 +11,7 @@
 | Trailing ellipsis control (`trailing_ellipsis = "period"\|"strip"\|"keep"`) | Yes | Yes | Yes |
 | Offline speaker diarization (`tract-onnx` + WeSpeaker ResNet34-LM) | Yes | Yes (with loopback) | Mic-only today; CLI `--enroll-speaker`/`--list-speakers`/`--forget-speaker` ready |
 | Custom `dictionary.txt`, fuzzy/phonetic matching, `--scan-suggestions` | Yes | Yes | Yes |
+| Teach Word (`--teach [word]`) | Native tray dialog + CLI | Yes (`--teach` CLI) | Yes (`--teach` CLI) |
 | Live mic dictation (`--dictate` Enter-to-toggle) | N/A (tray) | Yes | Yes |
 | IPC shortcut daemon (`--daemon` / `--toggle` / `--cancel` / `--status`) | N/A (hook) | Yes (bind any DE/WM key) | Yes (Shortcuts/Raycast/Hammerspoon) |
 | Clipboard copy / paste / Unicode typing | Native Win32 | `wl-clipboard`+`wtype` (Wayland) / `xclip`+`xdotool` (X11) | `pbcopy` / `pbpaste` / `osascript` |
@@ -49,6 +50,9 @@ cargo build --release
 # Interactive terminal dictation (Enter to start/stop, 'q' + Enter to quit)
 ./tinyquill --dictate
 
+# Teach a tricky word's pronunciation (3 spoken takes -> dictionary.txt)
+./tinyquill --teach "MyTerm"
+
 # Background daemon + bindable toggle command
 ./tinyquill --daemon &
 ./tinyquill --toggle   # start listening
@@ -82,6 +86,9 @@ Bind `./tinyquill --toggle` in **Shortcuts**, **Raycast**, **Alfred**, or **Hamm
 
 # Interactive dictation
 ./tinyquill --dictate
+
+# Teach a tricky word's pronunciation (3 spoken takes -> dictionary.txt)
+./tinyquill --teach "MyTerm"
 
 # IPC daemon (socket: $XDG_RUNTIME_DIR/tinyquill.sock)
 ./tinyquill --daemon &

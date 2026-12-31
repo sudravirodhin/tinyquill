@@ -16,6 +16,9 @@ mod paste;
 mod speakers;
 #[cfg(windows)]
 mod startup;
+mod teach;
+#[cfg(windows)]
+mod teach_ui;
 #[cfg(windows)]
 mod tray;
 #[cfg(unix)]
@@ -105,6 +108,7 @@ fn print_unix_quickstart() {
     println!("  tinyquill --record-meeting --mic-only");
     println!("  tinyquill --list-audio-apps      List PipeWire/PulseAudio output apps (Linux)");
     println!("  tinyquill --list-speakers        List saved speaker voiceprints");
+    println!("  tinyquill --teach [word]         Record 3 takes to teach pronunciation");
     println!("  tinyquill --smoke-check          Verify config, earcons, and model load");
     println!("See EXPERIMENTAL.md for OS permissions and global shortcut setup.");
 }
@@ -132,6 +136,7 @@ fn run_cli(args: &[String]) -> Result<(), String> {
             println!("  tinyquill --download-models [--with-diarization]");
             println!("  tinyquill --transcribe-wav <path>");
             println!("  tinyquill --scan-suggestions     Scan history.jsonl for near-miss suggestions");
+            println!("  tinyquill --teach [word]         Record 3 takes to teach pronunciation");
             println!("  tinyquill --list-audio-apps      List active render audio sessions");
             println!("  tinyquill --label-speaker <\"Speaker 1\"> <\"Name\">");
             println!("  tinyquill --enroll-speaker <\"Name\"> <path.wav>");
@@ -306,6 +311,11 @@ fn run_cli(args: &[String]) -> Result<(), String> {
                 res.audio_duration_s, res.elapsed_ms, res.rtf
             );
             Ok(())
+        }
+        "--teach" => {
+            let joined = args[1..].join(" ");
+            let initial = (!joined.trim().is_empty()).then_some(joined.as_str());
+            teach::run_cli_teach(initial)
         }
         "--scan-suggestions" => {
             let (cfg, _) = config::load_or_create()?;
