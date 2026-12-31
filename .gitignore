@@ -1,0 +1,5 @@
+/target
+*.pdb
+*.wav
+*.tmp
+.env

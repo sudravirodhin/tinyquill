@@ -1,0 +1,8 @@
+TinyQuill
+Copyright 2026 TinyQuill Contributors
+
+This product includes software developed by:
+- tinyasr (https://github.com/dkaraush/tinyasr) — Apache License 2.0
+- TelegramMessenger/TinyASR models (https://huggingface.co/TelegramMessenger/TinyASR) — Apache License 2.0
+  (trained primarily on YODAS v3, CC BY 3.0)
+- Silero VAD (https://github.com/snakers4/silero-vad) — MIT License
