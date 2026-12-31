@@ -1,4 +1,4 @@
-name: CI & Pre-Release
+name: CI & Release
 
 on:
   push:
@@ -119,6 +119,8 @@ jobs:
           cp dist/tinyquill-windows-x86_64/tinyquill-windows-x86_64.zip "release-assets/tinyquill-${TAG}-windows-x86_64.zip"
           cp dist/tinyquill-macos-arm64/tinyquill-macos-arm64.tar.gz "release-assets/tinyquill-${TAG}-macos-arm64.tar.gz"
           cp dist/tinyquill-linux-x86_64/tinyquill-linux-x86_64.tar.gz "release-assets/tinyquill-${TAG}-linux-x86_64.tar.gz"
+          (cd release-assets && sha256sum "tinyquill-${TAG}-windows-x86_64.zip" "tinyquill-${TAG}-macos-arm64.tar.gz" "tinyquill-${TAG}-linux-x86_64.tar.gz" > SHA256SUMS.txt)
+          cat release-assets/SHA256SUMS.txt
           ls -lh release-assets
 
       - name: Create or update GitHub Release
@@ -127,13 +129,13 @@ jobs:
         shell: bash
         run: |
           TAG="${GITHUB_REF_NAME}"
-          PRERELEASE_FLAG=""
+          FLAGS=()
           if [[ "$TAG" == *-* ]]; then
-            PRERELEASE_FLAG="--prerelease"
+            FLAGS+=(--prerelease)
           fi
-          NOTES="Experimental cross-platform build for macOS (Apple Silicon) and Linux (x86_64), plus Windows (x86_64). Compiled and unit-tested with \`RUSTFLAGS=-D warnings\` across all 3 OSes in GitHub Actions. See \`EXPERIMENTAL.md\` for setup instructions, permissions, and how to report feedback."
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" release-assets/* --clobber
+            gh release edit "$TAG" --title "TinyQuill $TAG" --notes-file .github/RELEASE_NOTES.md
           else
-            gh release create "$TAG" release-assets/* $PRERELEASE_FLAG --title "TinyQuill $TAG" --notes "$NOTES"
+            gh release create "$TAG" release-assets/* "${FLAGS[@]}" --title "TinyQuill $TAG" --notes-file .github/RELEASE_NOTES.md
           fi

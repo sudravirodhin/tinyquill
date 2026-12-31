@@ -1,8 +1,17 @@
 # TinyQuill
 
-> **Experimental Branch (`experimental/macos-linux`)**: Includes experimental macOS & Linux CLI/IPC support and 3-OS GitHub Actions builds. See [EXPERIMENTAL.md](EXPERIMENTAL.md) for setup and testing instructions. `main` remains the primary Windows branch.
-
 A lightweight, native Rust, 100% offline Windows system-tray dictation and per-app meeting transcription app powered by [tinyasr](https://github.com/dkaraush/tinyasr) (zero Electron, zero WebView, zero cloud telemetry).
+
+## Quick Start (Download & Run)
+
+### Windows (Recommended — Full Tray App & Meeting Mode)
+1. Download `tinyquill-v0.1.0-windows-x86_64.zip` (or the latest `*-windows-x86_64.zip`) from [GitHub Releases](https://github.com/sudravirodhin/tinyquill/releases/latest) and extract it.
+2. Double-click `tinyquill.exe`. Because binaries are currently unsigned, Windows SmartScreen may show *"Windows protected your PC"* — click **More info → Run anyway**.
+3. On first launch, TinyQuill automatically downloads its offline speech models (~40 MB total) to `%LOCALAPPDATA%\tinyquill\models\`. Meeting Mode speaker diarization lazily downloads an additional ~25 MB ONNX model the first time you record a meeting.
+4. Hold `Ctrl+Win` to dictate and release to paste (quick double-tap for hands-free; `Esc` cancels). Right-click the system tray icon for hotkeys, **Start with Windows**, **Dictionary**, and **Record Meeting** (`Ctrl+Alt+M`).
+
+### macOS (Apple Silicon) & Linux (Experimental CLI / IPC Daemon)
+- Download the matching `.tar.gz` from [GitHub Releases](https://github.com/sudravirodhin/tinyquill/releases/latest) and follow [EXPERIMENTAL.md](EXPERIMENTAL.md) (on macOS, run `xattr -d com.apple.quarantine ./tinyquill` for the unsigned build and grant Microphone + optional Accessibility permissions).
 
 ## Features
 
@@ -58,7 +67,7 @@ cargo build --release
 ## Roadmap
 
 - Platform abstraction layer for macOS (CoreAudio Process Taps) and Linux (PipeWire) while keeping core config, dictionary, history, model, and ASR modules OS-agnostic.
-- Automated release packaging via GitHub Actions and a multilingual model pack guide.
+- Code signing for Windows/macOS release binaries and a multilingual model pack guide.
 
 ## License
 

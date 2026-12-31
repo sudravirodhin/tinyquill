@@ -1,11 +1,11 @@
 # TinyQuill — Experimental macOS & Linux Guide
 
-> **Experimental Branch (`experimental/macos-linux`)**
-> `main` remains the primary, fully tested Windows release. This experimental build compiles and passes unit tests natively on `macos-latest` and `ubuntu-latest` via GitHub Actions, and provides real offline dictation + IPC shortcut integration while native GUI trays and macOS loopback capture are built out.
+> **Experimental Platform Builds (`main`)**
+> Windows is the primary, fully tested native system-tray and per-app Meeting Mode release. Experimental macOS (Apple Silicon) and Linux (`x86_64`) CLI/IPC builds are compiled and unit-tested natively on `macos-latest` and `ubuntu-latest` via GitHub Actions while native GUI trays and macOS loopback capture are built out.
 
 ## Platform Feature Matrix
 
-| Feature | Windows (`main`) | Linux (Experimental) | macOS (Experimental) |
+| Feature | Windows | Linux (Experimental) | macOS (Experimental) |
 |---|---|---|---|
 | Offline TinyASR + Silero VAD + `tinypar` | Yes | Yes | Yes |
 | Trailing ellipsis control (`trailing_ellipsis = "period"\|"strip"\|"keep"`) | Yes | Yes | Yes |
@@ -24,7 +24,7 @@
 ## macOS Quick Start
 
 ### 1. Install / Build
-Download `tinyquill-<tag>-macos-arm64.tar.gz` from the GitHub Pre-Release (or build from source on macOS):
+Download `tinyquill-<tag>-macos-arm64.tar.gz` from [GitHub Releases](https://github.com/sudravirodhin/tinyquill/releases/latest) (or build from source on macOS):
 ```bash
 tar -xzf tinyquill-*.tar.gz
 xattr -d com.apple.quarantine ./tinyquill   # required for unsigned experimental builds
