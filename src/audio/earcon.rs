@@ -1,7 +1,9 @@
 use std::f32::consts::PI;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+#[cfg(windows)]
 use windows::core::PCWSTR;
+#[cfg(windows)]
 use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
 
 const EARCON_SAMPLE_RATE: u32 = 44_100;
@@ -53,18 +55,30 @@ impl EarconBuffers {
 }
 
 /// Synthesizes and caches 44.1 kHz 16-bit mono WAV earcons in memory.
-/// Before swapping buffers on a volume hot-reload, in-flight `PlaySoundW` playback is halted
-/// under the buffer mutex so the OS mixer never reads freed memory.
+/// On Windows, in-flight `PlaySoundW` playback is halted under the buffer mutex before swapping
+/// buffers on volume hot-reload so the OS mixer never reads freed memory.
+/// On macOS/Linux, WAV files are cached under `$TMPDIR/tinyquill-earcons` and played on a single
+/// background worker thread (`afplay` / `pw-play` / `paplay` / `aplay`) that reaps each child.
 pub struct EarconPlayer {
     enabled: AtomicBool,
     buffers: Mutex<EarconBuffers>,
+    #[cfg(not(windows))]
+    player_tx: std::sync::mpsc::Sender<std::path::PathBuf>,
 }
 
 impl EarconPlayer {
     pub fn new(enabled: bool, volume: f32) -> Self {
+        let buffers = EarconBuffers::synthesize(volume);
+        #[cfg(not(windows))]
+        let player_tx = {
+            unix_audio::write_earcon_files(&buffers);
+            unix_audio::spawn_player_thread()
+        };
         Self {
             enabled: AtomicBool::new(enabled),
-            buffers: Mutex::new(EarconBuffers::synthesize(volume)),
+            buffers: Mutex::new(buffers),
+            #[cfg(not(windows))]
+            player_tx,
         }
     }
 
@@ -77,11 +91,15 @@ impl EarconPlayer {
         let vol = volume.clamp(0.0, 1.0);
         let mut guard = self.buffers.lock().unwrap();
         if (guard.volume - vol).abs() > 1e-4 {
-            // Halt any async in-flight playback before replacing the WAV buffers.
+            #[cfg(windows)]
             unsafe {
+                // Halt any async in-flight playback before replacing the WAV buffers.
                 let _ = PlaySoundW(PCWSTR::null(), None, Default::default());
             }
-            *guard = EarconBuffers::synthesize(vol);
+            let new_bufs = EarconBuffers::synthesize(vol);
+            #[cfg(not(windows))]
+            unix_audio::write_earcon_files(&new_bufs);
+            *guard = new_bufs;
         }
     }
 
@@ -89,22 +107,125 @@ impl EarconPlayer {
         if !self.enabled.load(Ordering::Relaxed) {
             return;
         }
-        let guard = self.buffers.lock().unwrap();
-        let wav = guard.get(earcon);
-        if wav.len() < 44 {
-            return;
+        #[cfg(windows)]
+        {
+            let guard = self.buffers.lock().unwrap();
+            let wav = guard.get(earcon);
+            if wav.len() < 44 {
+                return;
+            }
+            unsafe {
+                let _ = PlaySoundW(
+                    PCWSTR(wav.as_ptr() as *const u16),
+                    None,
+                    SND_MEMORY | SND_ASYNC | SND_NODEFAULT,
+                );
+            }
         }
-        unsafe {
-            let _ = PlaySoundW(
-                PCWSTR(wav.as_ptr() as *const u16),
-                None,
-                SND_MEMORY | SND_ASYNC | SND_NODEFAULT,
-            );
+        #[cfg(not(windows))]
+        {
+            let path = unix_audio::earcon_file_path(earcon);
+            if !path.is_file() {
+                let guard = self.buffers.lock().unwrap();
+                unix_audio::write_earcon_files(&guard);
+            }
+            let _ = self.player_tx.send(path);
         }
     }
 
     pub fn wav_bytes(&self, earcon: Earcon) -> Vec<u8> {
         self.buffers.lock().unwrap().get(earcon).to_vec()
+    }
+}
+
+#[cfg(not(windows))]
+mod unix_audio {
+    use super::{Earcon, EarconBuffers};
+    use std::fs;
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc::{self, Sender};
+    use std::thread;
+
+    fn cache_dir() -> PathBuf {
+        std::env::temp_dir().join("tinyquill-earcons")
+    }
+
+    pub fn earcon_file_path(earcon: Earcon) -> PathBuf {
+        let name = match earcon {
+            Earcon::Ready => "ready.wav",
+            Earcon::Locked => "locked.wav",
+            Earcon::Done => "done.wav",
+            Earcon::Cancel => "cancel.wav",
+        };
+        cache_dir().join(name)
+    }
+
+    pub fn write_earcon_files(bufs: &EarconBuffers) {
+        let dir = cache_dir();
+        if fs::create_dir_all(&dir).is_err() {
+            return;
+        }
+        for earcon in [Earcon::Ready, Earcon::Locked, Earcon::Done, Earcon::Cancel] {
+            let path = earcon_file_path(earcon);
+            let _ = fs::write(path, bufs.get(earcon));
+        }
+    }
+
+    pub fn spawn_player_thread() -> Sender<PathBuf> {
+        let (tx, rx) = mpsc::channel::<PathBuf>();
+        let _ = thread::Builder::new()
+            .name("tinyquill-earcon".into())
+            .spawn(move || {
+                while let Ok(path) = rx.recv() {
+                    play_wav_file(&path);
+                }
+            });
+        tx
+    }
+
+    #[cfg(target_os = "macos")]
+    fn play_wav_file(path: &PathBuf) {
+        let _ = Command::new("afplay")
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn play_wav_file(path: &PathBuf) {
+        static PLAYER: std::sync::OnceLock<Option<(&'static str, &'static [&'static str])>> =
+            std::sync::OnceLock::new();
+        let player = PLAYER.get_or_init(|| {
+            let candidates: [(&'static str, &'static [&'static str]); 3] = [
+                ("pw-play", &[]),
+                ("paplay", &[]),
+                ("aplay", &["-q"]),
+            ];
+            candidates
+                .into_iter()
+                .find(|(bin, _)| find_in_path(bin))
+        });
+        let Some((bin, args)) = player else {
+            return;
+        };
+        let _ = Command::new(bin)
+            .args(*args)
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn find_in_path(bin: &str) -> bool {
+        let Some(paths) = std::env::var_os("PATH") else {
+            return false;
+        };
+        std::env::split_paths(&paths).any(|dir| dir.join(bin).is_file())
     }
 }
 

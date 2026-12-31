@@ -1,5 +1,7 @@
 # TinyQuill
 
+> **Experimental Branch (`experimental/macos-linux`)**: Includes experimental macOS & Linux CLI/IPC support and 3-OS GitHub Actions builds. See [EXPERIMENTAL.md](EXPERIMENTAL.md) for setup and testing instructions. `main` remains the primary Windows branch.
+
 A lightweight, native Rust, 100% offline Windows system-tray dictation and per-app meeting transcription app powered by [tinyasr](https://github.com/dkaraush/tinyasr) (zero Electron, zero WebView, zero cloud telemetry).
 
 ## Features

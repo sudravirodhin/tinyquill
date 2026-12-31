@@ -3,3 +3,6 @@
 *.wav
 *.tmp
 .env
+.cache/
+.ignore
+tools/refresh_cache.mjs

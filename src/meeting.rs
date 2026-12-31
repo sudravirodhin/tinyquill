@@ -97,7 +97,14 @@ fn render_header(started: DateTime<Local>, ended: Option<DateTime<Local>>, targe
         ));
         out.push_str(&format!("- **Duration:** {}\n", format_duration_hms(dur_secs)));
     }
-    out.push_str(&format!("- **Source:** {target_label} + Microphone\n\n---\n\n"));
+    out.push_str(&format!(
+        "- **Source:** {}\n\n---\n\n",
+        if target_label == "Microphone" {
+            "Microphone".to_string()
+        } else {
+            format!("{target_label} + Microphone")
+        }
+    ));
     out
 }
 
@@ -169,10 +176,10 @@ pub struct MeetingStartParams {
     pub dictionary: Arc<Dictionary>,
     pub output_dir: PathBuf,
     pub idle_stop_minutes: u32,
-    pub target: LoopbackTarget,
+    pub target: Option<LoopbackTarget>,
 }
 
-/// Active dual-stream meeting recorder (`[You]` mic + `[<App>]`/`[System]` WASAPI loopback).
+/// Active meeting recorder (dual-stream `[You]` + `[<App>]`/`[System]`, or mic-only when `target` is `None`).
 pub struct MeetingRecorder {
     target_label: String,
     output_path: PathBuf,
@@ -200,7 +207,11 @@ impl MeetingRecorder {
 
         let started_local = Local::now();
         let started_instant = Instant::now();
-        let target_label = params.target.display_label();
+        let target_label = params
+            .target
+            .as_ref()
+            .map(LoopbackTarget::display_label)
+            .unwrap_or_else(|| "Microphone".to_string());
         let output_path = unique_meeting_path(&params.output_dir, started_local, &target_label);
 
         // Initialize the Markdown file immediately so partial transcripts survive unexpected exit.
@@ -215,15 +226,20 @@ impl MeetingRecorder {
         let shared_error: Arc<Mutex<Option<Box<dyn FnOnce(String) + Send>>>> =
             Arc::new(Mutex::new(Some(Box::new(on_error))));
 
-        let (loopback_tx, loopback_rx) = mpsc::channel::<AudioChunk>();
-        let err_lb = Arc::clone(&shared_error);
-        let loopback = LoopbackCapture::start(params.target.clone(), loopback_tx, move |msg| {
-            if let Ok(mut g) = err_lb.lock()
-                && let Some(cb) = g.take()
-            {
-                cb(msg);
-            }
-        })?;
+        let (loopback, loopback_rx) = if let Some(target) = params.target.as_ref() {
+            let (loopback_tx, loopback_rx) = mpsc::channel::<AudioChunk>();
+            let err_lb = Arc::clone(&shared_error);
+            let lb = LoopbackCapture::start(target.clone(), loopback_tx, move |msg| {
+                if let Ok(mut g) = err_lb.lock()
+                    && let Some(cb) = g.take()
+                {
+                    cb(msg);
+                }
+            })?;
+            (Some(lb), Some(loopback_rx))
+        } else {
+            (None, None)
+        };
 
         let (mic_tx, mic_rx) = mpsc::channel::<AudioChunk>();
         let err_mic = Arc::clone(&shared_error);
@@ -259,19 +275,24 @@ impl MeetingRecorder {
             started_instant,
         )?;
 
-        let loopback_asr_handle = spawn_meeting_asr_thread(
-            "tinyquill-meeting-loopback",
-            target_label.clone(),
-            Arc::clone(&params.models),
-            params.language,
-            params.hotword_score,
-            Arc::clone(&params.dictionary),
-            loopback_rx,
-            utterance_tx,
-            seq_counter,
-            Arc::clone(&last_activity_ms),
-            started_instant,
-        )?;
+        let loopback_asr_handle = if let Some(lb_rx) = loopback_rx {
+            Some(spawn_meeting_asr_thread(
+                "tinyquill-meeting-loopback",
+                target_label.clone(),
+                Arc::clone(&params.models),
+                params.language,
+                params.hotword_score,
+                Arc::clone(&params.dictionary),
+                lb_rx,
+                utterance_tx,
+                seq_counter,
+                Arc::clone(&last_activity_ms),
+                started_instant,
+            )?)
+        } else {
+            drop(utterance_tx);
+            None
+        };
 
         let writer_path = output_path.clone();
         let writer_label = target_label.clone();
@@ -302,10 +323,10 @@ impl MeetingRecorder {
             target_label,
             output_path,
             mic_sub_id,
-            loopback: Some(loopback),
+            loopback,
             mic_tx: Some(mic_tx),
             mic_asr_handle: Some(mic_asr_handle),
-            loopback_asr_handle: Some(loopback_asr_handle),
+            loopback_asr_handle,
             writer_handle: Some(writer_handle),
         })
     }
@@ -632,5 +653,13 @@ mod tests {
         assert!(recent[1].ends_with("2026-05-02_10-00_teams.md"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn render_header_handles_mic_only_source() {
+        let started = Local.with_ymd_and_hms(2026, 5, 10, 10, 0, 0).unwrap();
+        let hdr = render_header(started, None, "Microphone");
+        assert!(hdr.contains("- **Source:** Microphone\n"));
+        assert!(!hdr.contains("Microphone + Microphone"));
     }
 }
