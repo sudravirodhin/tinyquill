@@ -56,14 +56,17 @@ impl HistoryStore {
         Ok(entry)
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn latest(&self) -> Option<&HistoryEntry> {
         self.entries.front()
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn recent(&self, count: usize) -> Vec<&HistoryEntry> {
         self.entries.iter().take(count).collect()
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn get(&self, index: usize) -> Option<&HistoryEntry> {
         self.entries.get(index)
     }

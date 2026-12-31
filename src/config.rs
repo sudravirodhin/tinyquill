@@ -23,6 +23,7 @@ pub enum HotkeyChord {
 }
 
 impl HotkeyChord {
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn display_label(self) -> &'static str {
         match self {
             HotkeyChord::CtrlWin => "Ctrl+Win",
@@ -108,6 +109,7 @@ pub enum PillPosition {
 }
 
 impl PillPosition {
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub const ALL: [PillPosition; 6] = [
         PillPosition::BottomCenter,
         PillPosition::TopCenter,
@@ -117,6 +119,7 @@ impl PillPosition {
         PillPosition::TopLeft,
     ];
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn display_label(self) -> &'static str {
         match self {
             PillPosition::BottomCenter => "Bottom Center",
@@ -357,6 +360,7 @@ impl ConfigManager {
         Ok(true)
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn save(&mut self) -> Result<(), String> {
         self.current.sanitize();
         save_at(&self.path, &self.current)?;
@@ -368,10 +372,12 @@ impl ConfigManager {
         &self.current
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn current_mut(&mut self) -> &mut Config {
         &mut self.current
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn path(&self) -> &Path {
         &self.path
     }

@@ -141,6 +141,7 @@ pub fn is_idle_timed_out(idle_stop_minutes: u32, now_ms: u64, last_activity_ms: 
 }
 
 /// Return up to `limit` most recent `.md` files in `dir`, newest first.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn list_recent_meetings(dir: &Path, limit: usize) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();

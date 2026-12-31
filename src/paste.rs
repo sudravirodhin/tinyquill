@@ -9,6 +9,7 @@ pub(crate) fn apply_trailing_space(text: &str, trailing_space: bool) -> String {
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn copy_to_clipboard(text: &str) -> Result<u32, String> {
     platform::copy_to_clipboard(text)
 }
@@ -41,7 +42,8 @@ mod platform {
     const CF_UNICODETEXT: u32 = 13;
 
     /// Copy UTF-16 text to the clipboard with retries if another app briefly holds it.
-    pub fn copy_to_clipboard(text: &str) -> Result<u32, String> {
+    #[cfg_attr(not(windows), allow(dead_code))]
+pub fn copy_to_clipboard(text: &str) -> Result<u32, String> {
         let wide: Vec<u16> = OsStr::new(text).encode_wide().chain(std::iter::once(0)).collect();
         let seq = unsafe {
             open_clipboard_retry()?;
@@ -388,7 +390,8 @@ mod platform {
     }
 
     #[cfg(target_os = "macos")]
-    pub fn copy_to_clipboard(text: &str) -> Result<u32, String> {
+    #[cfg_attr(not(windows), allow(dead_code))]
+pub fn copy_to_clipboard(text: &str) -> Result<u32, String> {
         run_stdin_command("pbcopy", &[], text).map(|()| 0)
     }
 
@@ -433,7 +436,8 @@ end run"#;
     }
 
     #[cfg(target_os = "linux")]
-    pub fn copy_to_clipboard(text: &str) -> Result<u32, String> {
+    #[cfg_attr(not(windows), allow(dead_code))]
+pub fn copy_to_clipboard(text: &str) -> Result<u32, String> {
         if is_wayland() && run_stdin_command("wl-copy", &[], text).is_ok() {
             return Ok(0);
         }

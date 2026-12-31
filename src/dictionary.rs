@@ -417,23 +417,27 @@ fn ensure_dictionary_file(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn append_canonical(path: &Path, term: &str) -> Result<(), String> {
     ensure_dictionary_file(path)?;
     append_unique_line(path, term.trim())
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn append_mapping(path: &Path, heard: &str, canonical: &str) -> Result<(), String> {
     ensure_dictionary_file(path)?;
     let line = format!("{} => {}", heard.trim(), canonical.trim());
     append_unique_line(path, &line)
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn append_ignore(path: &Path, phrase: &str) -> Result<(), String> {
     ensure_dictionary_file(path)?;
     let line = format!("!{}", phrase.trim());
     append_unique_line(path, &line)
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn append_unique_line(path: &Path, new_line: &str) -> Result<(), String> {
     let existing = fs::read_to_string(path).unwrap_or_default();
     if existing
@@ -605,6 +609,7 @@ impl SuggestionStore {
         changed
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn remove(&mut self, idx: usize) -> Option<PendingSuggestion> {
         if idx >= self.items.len() {
             return None;
@@ -614,6 +619,7 @@ impl SuggestionStore {
         Some(item)
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn clear(&mut self) {
         self.items.clear();
         let _ = self.save();

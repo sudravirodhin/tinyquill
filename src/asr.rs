@@ -30,6 +30,7 @@ pub fn join_words(words: &[tinyasr::Word]) -> String {
 #[derive(Debug, Clone)]
 pub struct TranscriptOutcome {
     pub text: String,
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub auto_fixes: Vec<AutoFix>,
     pub suggestions: Vec<CandidateSuggestion>,
 }

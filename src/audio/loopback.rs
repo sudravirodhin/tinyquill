@@ -1,8 +1,8 @@
 use crate::audio::CaptureChannel;
 #[cfg(any(windows, target_os = "linux"))]
-use crate::audio::{AudioChunk, TARGET_SAMPLE_RATE};
+use crate::audio::AudioChunk;
 #[cfg(windows)]
-use crate::audio::MonoResampler;
+use crate::audio::{MonoResampler, TARGET_SAMPLE_RATE};
 use std::collections::{HashMap, HashSet};
 #[cfg(windows)]
 use std::ffi::OsString;
@@ -13,8 +13,10 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::Path;
 #[cfg(any(windows, target_os = "linux"))]
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(windows)]
 use std::sync::mpsc::{self, Sender};
+#[cfg(target_os = "linux")]
+use std::sync::mpsc::Sender;
 #[cfg(any(windows, target_os = "linux"))]
 use std::sync::Arc;
 #[cfg(windows)]
@@ -71,6 +73,7 @@ const MAX_SILENCE_PAD_SAMPLES: usize = 3200; // 200 ms cap per tick
 
 /// A running application with an active or inactive WASAPI render audio session.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub struct AudioAppTarget {
     pub pid: u32,
     pub exe_name: String,
@@ -80,6 +83,7 @@ pub struct AudioAppTarget {
 
 /// Target for WASAPI loopback capture.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub enum LoopbackTarget {
     Process(AudioAppTarget),
     SystemAudio,
@@ -93,6 +97,7 @@ impl LoopbackTarget {
         }
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn config_key(&self) -> String {
         match self {
             LoopbackTarget::Process(app) => app.exe_name.clone(),
@@ -100,6 +105,7 @@ impl LoopbackTarget {
         }
     }
 
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub fn capture_channel(&self) -> CaptureChannel {
         match self {
             LoopbackTarget::Process(app) => CaptureChannel::ProcessLoopback {
@@ -256,6 +262,7 @@ use win_internal::RawBlobPropVariant;
 
 /// Walk the process parent chain while the parent shares the same lowercase executable name.
 /// This resolves Electron/Chromium multi-process apps to their root tree PID.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn resolve_root_pid(pid: u32, proc_map: &HashMap<u32, (u32, String)>) -> u32 {
     let Some((_, start_exe)) = proc_map.get(&pid) else {
         return pid;
@@ -279,6 +286,7 @@ pub fn resolve_root_pid(pid: u32, proc_map: &HashMap<u32, (u32, String)>) -> u32
 }
 
 /// Map executable filenames to concise human-friendly labels.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn friendly_app_label(exe_name: &str) -> String {
     let base = Path::new(exe_name)
         .file_name()
@@ -312,6 +320,7 @@ pub fn friendly_app_label(exe_name: &str) -> String {
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn is_known_call_app(exe_name: &str) -> bool {
     matches!(
         exe_name.to_ascii_lowercase().as_str(),
@@ -325,6 +334,7 @@ fn is_known_call_app(exe_name: &str) -> bool {
 }
 
 /// Choose the default loopback target for hotkey-initiated meetings (`Ctrl+Alt+M`).
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn select_default_target(
     apps: &[AudioAppTarget],
     saved_default: Option<&str>,
