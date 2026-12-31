@@ -8,6 +8,8 @@
 | Feature | Windows (`main`) | Linux (Experimental) | macOS (Experimental) |
 |---|---|---|---|
 | Offline TinyASR + Silero VAD + `tinypar` | Yes | Yes | Yes |
+| Trailing ellipsis control (`trailing_ellipsis = "period"\|"strip"\|"keep"`) | Yes | Yes | Yes |
+| Offline speaker diarization (`tract-onnx` + WeSpeaker ResNet34-LM) | Yes | Yes (with loopback) | Mic-only today; CLI `--enroll-speaker`/`--list-speakers`/`--forget-speaker` ready |
 | Custom `dictionary.txt`, fuzzy/phonetic matching, `--scan-suggestions` | Yes | Yes | Yes |
 | Live mic dictation (`--dictate` Enter-to-toggle) | N/A (tray) | Yes | Yes |
 | IPC shortcut daemon (`--daemon` / `--toggle` / `--cancel` / `--status`) | N/A (hook) | Yes (bind any DE/WM key) | Yes (Shortcuts/Raycast/Hammerspoon) |

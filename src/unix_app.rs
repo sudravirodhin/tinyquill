@@ -4,9 +4,11 @@ use crate::audio::loopback::{self, LoopbackTarget};
 use crate::audio::mic::{MicCapture, SubscriberId};
 use crate::audio::AudioChunk;
 use crate::config::{self, ConfigManager, MicMode};
+use crate::diarization::SpeakerEmbedder;
 use crate::dictionary::{DictionaryManager, SuggestionStore};
 use crate::history::HistoryStore;
-use crate::meeting::{MeetingRecorder, MeetingStartParams};
+use crate::meeting::{MeetingDiarizationConfig, MeetingRecorder, MeetingStartParams};
+use crate::speakers::SpeakerStore;
 use crate::{models, paste};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
@@ -290,6 +292,7 @@ pub fn run_daemon(no_paste: bool, socket_override: Option<PathBuf>) -> Result<()
                             audio_rx,
                             language: cfg_mgr.current().language.clone(),
                             hotword_score: cfg_mgr.current().hotword_score,
+                            trailing_ellipsis: cfg_mgr.current().trailing_ellipsis,
                             dictionary: dict_mgr.current(),
                             cancel: Arc::clone(&cancel),
                             on_preview: Box::new(|_| {}),
@@ -465,6 +468,7 @@ pub fn run_interactive_dictate(no_paste: bool) -> Result<(), String> {
             audio_rx,
             language: cfg_mgr.current().language.clone(),
             hotword_score: cfg_mgr.current().hotword_score,
+            trailing_ellipsis: cfg_mgr.current().trailing_ellipsis,
             dictionary: dict_mgr.current(),
             cancel: Arc::clone(&cancel),
             on_preview: Box::new(|text| {
@@ -554,6 +558,38 @@ pub fn run_cli_meeting(target_arg: Option<&str>, mic_only: bool) -> Result<(), S
     let (stop_tx, stop_rx) = mpsc::channel::<String>();
     let idle_tx = stop_tx.clone();
     let err_tx = stop_tx.clone();
+    let diarization = if target.is_some() && cfg.meetings.diarization {
+        match models::ensure_speaker_model(&mdir, |p| {
+            if let Some(total) = p.total_bytes {
+                let pct = (p.bytes_downloaded as f64 / total.max(1) as f64 * 100.0).min(100.0);
+                eprint!("\rDownloading {}: {:.1}%   ", p.file_name, pct);
+            }
+            if p.done {
+                eprintln!();
+            }
+        })
+        .and_then(|p| SpeakerEmbedder::load(&p))
+        {
+            Ok(emb) => {
+                let store = SpeakerStore::open(config::speakers_path());
+                Some(MeetingDiarizationConfig {
+                    embedder: emb,
+                    saved_speakers: store.speakers().to_vec(),
+                    threshold: cfg.meetings.diarization_threshold,
+                    min_diarization_ms: cfg.meetings.min_diarization_ms as u64,
+                    last_speakers_path: config::last_meeting_speakers_path(),
+                    label_file_path: config::label_speakers_path(),
+                })
+            }
+            Err(e) => {
+                eprintln!("Note: speaker diarization unavailable ({e}); continuing without speaker separation.");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let recorder = MeetingRecorder::start(
         MeetingStartParams {
             models: loaded,
@@ -563,6 +599,7 @@ pub fn run_cli_meeting(target_arg: Option<&str>, mic_only: bool) -> Result<(), S
             output_dir,
             idle_stop_minutes: cfg.meetings.idle_stop_minutes,
             target,
+            diarization,
         },
         &mic,
         move || {

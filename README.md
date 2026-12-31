@@ -11,6 +11,7 @@ A lightweight, native Rust, 100% offline Windows system-tray dictation and per-a
 - **Hold-to-talk & hands-free hotkey:** Hold `Ctrl+Win` (default; also `Right Alt` or `Ctrl+Shift+Space`) to dictate and release to paste at cursor (`trailing_space = true` by default). Quick double-tap locks hands-free mode (`Ctrl+Win` stops, `Esc` cancels). Virtual desktop shortcuts (`Ctrl+Win+Left/Right/D`) pass through untouched.
 - **Warm 300 ms Pre-Roll + auto-recovery:** Defaults to a RAM-only ring buffer for instant ready chimes and zero clipped opening syllables, plus `350 ms` post-release `tail_hold_ms` and automatic WASAPI stream recovery across headset switches, USB unplugs, and sleep-wake. Toggle **Open on Press** from the tray to drop the persistent mic indicator when idle.
 - **Clipboard-safe paste modes:** Default clipboard snapshot/restore + `Ctrl+V`, or optional `[paste] method = "type_unicode"` (`SendInput` with `KEYEVENTF_UNICODE`) so images or copied files on your clipboard are never touched.
+- **Trailing ellipsis control:** Configurable `trailing_ellipsis = "period"` *(default)* | `"strip"` | `"keep"` in `config.toml` (auto hot-reloads; live preview strips pause `...` whenever mode is `"period"` or `"strip"`).
 - **Floating live overlay pill:** Click-through, non-focus-stealing topmost pill positioned on the active monitor with 6 anchor presets (`Bottom Center`, `Top Center`, and all four corners) and a trailing live word preview (`… most recent words`) snapped to word boundaries.
 - **Custom dictionary & suggestions:** Auto-reloading `dictionary.txt` (canonical hotwords, `heard => Canonical` mappings, `!ignore` rules), conservative fuzzy/phonetic matching with span-swallowing and onset safeguards, 1-click tray **Suggestions**, and **Ignore Last Auto-Fix**.
 - **Daily-driver controls:** **Start with Windows** tray toggle (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, no admin required), live `config.toml` hot-reload, **Open Log File**, and local JSONL transcript history.
@@ -20,6 +21,7 @@ A lightweight, native Rust, 100% offline Windows system-tray dictation and per-a
 - **Multi-process & headset aware:** Resolves Electron/Chromium audio subprocesses to the app's root PID and scans both `Console` and `Communications` render endpoints.
 - **Dual-stream verbatim Markdown:** Runs two concurrent `tinyasr::Session` streams sharing the loaded models (`[You]` + `[<App>]` or `[System]`) with wall-clock `[HH:MM:SS]` timestamps, crash-safe live flushing to `Documents\TinyQuill\Meetings\YYYY-MM-DD_HH-MM_<slug>.md`, and chronological re-sorting on stop. Zero audio files are written to disk.
 - **Non-disruptive workflow:** `Ctrl+Win` dictation continues working mid-call without interrupting meeting capture. Shows a red tray dot, brief 2.5-second start/stop pill toasts, headphone earcons only, and a configurable 15-minute idle auto-stop (`idle_stop_minutes = 0` disables).
+- **Offline speaker diarization (pure Rust, zero DLLs):** On first Meeting Mode start (`[meetings] diarization = true`), lazily downloads the Apache-2.0 WeSpeaker ResNet34-LM ONNX model (~25 MB) via pure-Rust `tract-onnx` (zero extra download for dictation-only users; graceful fallback to app label if offline). Labels turns live (`**You:**`, `**DM:**`, `**Speaker 1:**`, or app label fallback for `< 1 s` interjections > 3 s after the previous speaker), refines globally with average-linkage AHC on stop, and stores only frozen L2-normalized float voiceprints in `speakers.json` (zero audio saved). Use tray **Label Last Meeting Speakers** (opens editable `label_speakers.txt` with sample quotes) or CLI speaker commands to name voices across calls.
 
 ## Paths
 
@@ -29,15 +31,21 @@ A lightweight, native Rust, 100% offline Windows system-tray dictation and per-a
 - History: `%LOCALAPPDATA%\tinyquill\history.jsonl`
 - Suggestions: `%LOCALAPPDATA%\tinyquill\suggestions.json`
 - Log: `%LOCALAPPDATA%\tinyquill\tinyquill.log`
+- Speakers: `%APPDATA%\tinyquill\speakers.json` (frozen float voiceprints only; zero audio)
+- Speaker Labeling: `%APPDATA%\tinyquill\label_speakers.txt`
 - Meetings: `Documents\TinyQuill\Meetings\YYYY-MM-DD_HH-MM_<slug>.md`
 
 ## CLI Commands
 
 - `tinyquill.exe` — launch system-tray app (auto-downloads models on first run)
-- `tinyquill.exe --download-models` — download and unpack models to `%LOCALAPPDATA%\tinyquill\models\`
+- `tinyquill.exe --download-models [--with-diarization]` — download and unpack models to `%LOCALAPPDATA%\tinyquill\models\` (optionally include speaker-embedding model)
 - `tinyquill.exe --transcribe-wav <path>` — transcribe a WAV file verbatim and print latency/RTF
 - `tinyquill.exe --scan-suggestions` — scan `history.jsonl` against `dictionary.txt` for near-miss suggestions
 - `tinyquill.exe --list-audio-apps` — list active WASAPI render audio sessions detected for Meeting Mode
+- `tinyquill.exe --label-speaker "<Speaker 1>" "<Name>"` — save voiceprint from the last meeting and rewrite labels in its `.md`
+- `tinyquill.exe --enroll-speaker "<Name>" <path.wav>` — enroll a speaker voiceprint from a WAV sample
+- `tinyquill.exe --list-speakers` — list saved voiceprints
+- `tinyquill.exe --forget-speaker "<Name>"` — delete a saved voiceprint
 - `tinyquill.exe --smoke-check` — verify config, earcon synthesis, and model loading
 
 ## Build

@@ -154,13 +154,25 @@ impl Default for OverlayConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TrailingEllipsis {
+    #[default]
+    Period,
+    Strip,
+    Keep,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MeetingsConfig {
     pub output_dir: Option<String>,
     pub default_target: Option<String>,
     pub idle_stop_minutes: u32,
     pub hotkey_enabled: bool,
+    pub diarization: bool,
+    pub diarization_threshold: f32,
+    pub min_diarization_ms: u32,
 }
 
 impl Default for MeetingsConfig {
@@ -170,6 +182,9 @@ impl Default for MeetingsConfig {
             default_target: None,
             idle_stop_minutes: 15,
             hotkey_enabled: true,
+            diarization: true,
+            diarization_threshold: 0.58,
+            min_diarization_ms: 1000,
         }
     }
 }
@@ -192,6 +207,7 @@ pub struct Config {
     pub mic_mode: MicMode,
     pub pre_roll_ms: u32,
     pub tail_hold_ms: u32,
+    pub trailing_ellipsis: TrailingEllipsis,
     pub hotkey: HotkeyConfig,
     pub earcons: EarconConfig,
     pub paste: PasteConfig,
@@ -213,6 +229,7 @@ impl Default for Config {
             mic_mode: MicMode::WarmPreRoll,
             pre_roll_ms: 300,
             tail_hold_ms: 350,
+            trailing_ellipsis: TrailingEllipsis::Period,
             hotkey: HotkeyConfig::default(),
             earcons: EarconConfig::default(),
             paste: PasteConfig::default(),
@@ -239,6 +256,12 @@ impl Config {
         self.tail_hold_ms = self.tail_hold_ms.clamp(0, 2000);
         self.overlay.margin_x = self.overlay.margin_x.clamp(0, 400);
         self.overlay.margin_y = self.overlay.margin_y.clamp(0, 400);
+        self.meetings.diarization_threshold = if self.meetings.diarization_threshold.is_finite() {
+            self.meetings.diarization_threshold.clamp(0.2, 0.95)
+        } else {
+            0.58
+        };
+        self.meetings.min_diarization_ms = self.meetings.min_diarization_ms.clamp(300, 5000);
         if self.language.trim().is_empty() {
             self.language = "en".to_string();
         }
@@ -285,6 +308,24 @@ pub fn suggestions_path() -> PathBuf {
 
 pub fn log_path() -> PathBuf {
     data_dir().join("tinyquill.log")
+}
+
+pub fn speakers_path() -> PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(APP_DIR_NAME)
+        .join("speakers.json")
+}
+
+pub fn label_speakers_path() -> PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(APP_DIR_NAME)
+        .join("label_speakers.txt")
+}
+
+pub fn last_meeting_speakers_path() -> PathBuf {
+    data_dir().join("last_meeting_speakers.json")
 }
 
 pub fn meetings_output_dir(cfg: &Config) -> PathBuf {
@@ -394,7 +435,9 @@ pub fn save_at(path: &Path, cfg: &Config) -> Result<(), String> {
 # TinyQuill configuration\n\
 # mic_mode: \"warm_pre_roll\" (default) or \"open_on_press\" (no persistent mic icon)\n\
 # tail_hold_ms: keep capturing after hotkey release before finalizing (0..=2000)\n\
+# trailing_ellipsis: \"period\" (default), \"strip\", or \"keep\"\n\
 # hotkey.chord: \"ctrl_win\" (default), \"right_alt\", or \"ctrl_shift_space\"\n\
+# meetings.diarization: offline pure-Rust speaker clustering (lazy-downloads ~25 MB model)\n\
 # hotwords: custom vocabulary phrases biased in full-context re-decodes\n\
 # [[replacements]] rules apply verbatim substitutions after transcription\n\n";
     let tmp = path.with_extension("toml.tmp");
@@ -477,6 +520,7 @@ mod tests {
         assert_eq!(parsed.model_pack, "en-ru-uk.tzf.gz");
         assert_eq!(parsed.mic_mode, MicMode::WarmPreRoll);
         assert_eq!(parsed.tail_hold_ms, 350);
+        assert_eq!(parsed.trailing_ellipsis, TrailingEllipsis::Period);
         assert_eq!(parsed.hotkey.chord, HotkeyChord::CtrlWin);
         assert_eq!(parsed.hotkey.double_tap_window_ms, 550);
         assert_eq!(parsed.paste.method, PasteMethod::Clipboard);
@@ -585,5 +629,34 @@ mod tests {
         let encoded = toml::to_string_pretty(&cfg).unwrap();
         let decoded: Config = toml::from_str(&encoded).unwrap();
         assert_eq!(decoded.meetings, cfg.meetings);
+    }
+
+    #[test]
+    fn trailing_ellipsis_and_diarization_config_roundtrip_and_sanitize() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.trailing_ellipsis, TrailingEllipsis::Period);
+        assert!(cfg.meetings.diarization);
+        assert!((cfg.meetings.diarization_threshold - 0.58).abs() < 1e-4);
+        assert_eq!(cfg.meetings.min_diarization_ms, 1000);
+
+        cfg.trailing_ellipsis = TrailingEllipsis::Strip;
+        cfg.meetings.diarization_threshold = 9.0;
+        cfg.meetings.min_diarization_ms = 50;
+        cfg.sanitize();
+        assert!((cfg.meetings.diarization_threshold - 0.95).abs() < 1e-4);
+        assert_eq!(cfg.meetings.min_diarization_ms, 300);
+
+        let encoded = toml::to_string_pretty(&cfg).unwrap();
+        assert!(encoded.contains("trailing_ellipsis = \"strip\""));
+        let decoded: Config = toml::from_str(&encoded).unwrap();
+        assert_eq!(decoded.trailing_ellipsis, TrailingEllipsis::Strip);
+        assert!((decoded.meetings.diarization_threshold - 0.95).abs() < 1e-4);
+        assert_eq!(decoded.meetings.min_diarization_ms, 300);
+
+        // Legacy TOML missing new fields keeps defaults.
+        let legacy: Config = toml::from_str("[meetings]\nidle_stop_minutes = 10\n").unwrap();
+        assert_eq!(legacy.trailing_ellipsis, TrailingEllipsis::Period);
+        assert!(legacy.meetings.diarization);
+        assert_eq!(legacy.meetings.min_diarization_ms, 1000);
     }
 }

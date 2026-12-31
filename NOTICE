@@ -6,3 +6,4 @@ This product includes software developed by:
 - TelegramMessenger/TinyASR models (https://huggingface.co/TelegramMessenger/TinyASR) — Apache License 2.0
   (trained primarily on YODAS v3, CC BY 3.0)
 - Silero VAD (https://github.com/snakers4/silero-vad) — MIT License
+- WeSpeaker ResNet34-LM speaker embedding model via k2-fsa/sherpa-onnx (https://github.com/wenet-e2e/wespeaker, https://github.com/k2-fsa/sherpa-onnx) — Apache License 2.0

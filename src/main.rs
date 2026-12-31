@@ -3,6 +3,7 @@
 mod asr;
 mod audio;
 mod config;
+mod diarization;
 mod dictionary;
 mod history;
 #[cfg(windows)]
@@ -12,6 +13,7 @@ mod models;
 #[cfg(windows)]
 mod overlay;
 mod paste;
+mod speakers;
 #[cfg(windows)]
 mod startup;
 #[cfg(windows)]
@@ -24,12 +26,14 @@ mod win_app;
 use audio::earcon::{Earcon, EarconPlayer};
 #[cfg(not(target_os = "macos"))]
 use audio::loopback;
+use diarization::SpeakerEmbedder;
 use dictionary::{DictionaryManager, SuggestionStore};
 use history::HistoryStore;
+use speakers::{LastMeetingSpeakers, SpeakerStore};
 use std::fs::{self, OpenOptions};
+use std::path::Path;
 #[cfg(unix)]
 use std::path::PathBuf;
-use std::path::Path;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -91,7 +95,7 @@ fn init_file_logging() {
 fn print_unix_quickstart() {
     println!("TinyQuill (experimental macOS & Linux build)");
     println!("Native system tray is Windows-only for now. Available commands:");
-    println!("  tinyquill --download-models      Download & unpack TinyASR models");
+    println!("  tinyquill --download-models [--with-diarization]");
     println!("  tinyquill --dictate              Interactive Enter-to-toggle dictation");
     println!("  tinyquill --daemon               Run background IPC dictation daemon");
     println!("  tinyquill --toggle               Toggle recording on running daemon");
@@ -100,6 +104,7 @@ fn print_unix_quickstart() {
     println!("  tinyquill --stop-daemon          Stop running daemon");
     println!("  tinyquill --record-meeting --mic-only");
     println!("  tinyquill --list-audio-apps      List PipeWire/PulseAudio output apps (Linux)");
+    println!("  tinyquill --list-speakers        List saved speaker voiceprints");
     println!("  tinyquill --smoke-check          Verify config, earcons, and model load");
     println!("See EXPERIMENTAL.md for OS permissions and global shortcut setup.");
 }
@@ -124,10 +129,14 @@ fn run_cli(args: &[String]) -> Result<(), String> {
             println!("TinyQuill — offline dictation & meeting transcription powered by TinyASR");
             println!("Usage:");
             println!("  tinyquill                        Launch tray app (Windows) or print quick start (macOS/Linux)");
-            println!("  tinyquill --download-models      Download & unpack TinyASR models");
+            println!("  tinyquill --download-models [--with-diarization]");
             println!("  tinyquill --transcribe-wav <path>");
             println!("  tinyquill --scan-suggestions     Scan history.jsonl for near-miss suggestions");
             println!("  tinyquill --list-audio-apps      List active render audio sessions");
+            println!("  tinyquill --label-speaker <\"Speaker 1\"> <\"Name\">");
+            println!("  tinyquill --enroll-speaker <\"Name\"> <path.wav>");
+            println!("  tinyquill --list-speakers        List saved speaker voiceprints");
+            println!("  tinyquill --forget-speaker <\"Name\">");
             println!("  tinyquill --smoke-check          Verify config, earcons, and model load");
             #[cfg(unix)]
             {
@@ -143,6 +152,7 @@ fn run_cli(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "--download-models" => {
+            let with_diarization = args.iter().any(|a| a == "--with-diarization");
             let (cfg, cfg_path) = config::load_or_create()?;
             let mdir = config::models_dir();
             println!("Config: {}", cfg_path.display());
@@ -166,6 +176,110 @@ fn run_cli(args: &[String]) -> Result<(), String> {
             println!("VAD model: {}", paths.vad.display());
             if let Some(para) = paths.para {
                 println!("Paragraph model: {}", para.display());
+            }
+            if with_diarization {
+                let spk_path = models::ensure_speaker_model(&mdir, |p| {
+                    if let Some(total) = p.total_bytes {
+                        let pct =
+                            (p.bytes_downloaded as f64 / total.max(1) as f64 * 100.0).min(100.0);
+                        eprint!("\rDownloading {}: {:.1}%   ", p.file_name, pct);
+                    } else {
+                        eprint!(
+                            "\rDownloading {}: {:.2} MiB   ",
+                            p.file_name,
+                            p.bytes_downloaded as f64 / 1_048_576.0
+                        );
+                    }
+                    if p.done {
+                        eprintln!();
+                    }
+                })?;
+                println!("Speaker model: {}", spk_path.display());
+            }
+            Ok(())
+        }
+        "--label-speaker" => {
+            let old_label = args
+                .get(1)
+                .ok_or_else(|| "missing current speaker label (e.g., \"Speaker 1\")".to_string())?;
+            let new_name = args
+                .get(2)
+                .ok_or_else(|| "missing new speaker name after label".to_string())?;
+            let mut store = SpeakerStore::open(config::speakers_path());
+            let last_path = config::last_meeting_speakers_path();
+            let applied = speakers::apply_speaker_labels(
+                &mut store,
+                &last_path,
+                &[(old_label.clone(), new_name.clone())],
+            )?;
+            if applied.is_empty() {
+                return Err(format!(
+                    "speaker \"{old_label}\" not found in last diarized meeting ({})",
+                    last_path.display()
+                ));
+            }
+            if let Some(updated) = LastMeetingSpeakers::load(&last_path) {
+                let _ = speakers::write_label_template(&config::label_speakers_path(), &updated);
+            }
+            for (from, to, lines) in applied {
+                println!(
+                    "Saved voiceprint \"{to}\" and updated {lines} line(s) (\"{from}\" -> \"{to}\")"
+                );
+            }
+            Ok(())
+        }
+        "--enroll-speaker" => {
+            let name = args
+                .get(1)
+                .ok_or_else(|| "missing speaker name after --enroll-speaker".to_string())?;
+            let wav_path = args
+                .get(2)
+                .ok_or_else(|| "missing WAV file path after speaker name".to_string())?;
+            let bytes =
+                fs::read(wav_path).map_err(|e| format!("failed to read {wav_path}: {e}"))?;
+            let (samples_16k, dur_s) = asr::decode_wav_to_16k_mono(&bytes)?;
+            let spk_path = models::ensure_speaker_model(&config::models_dir(), |p| {
+                if let Some(total) = p.total_bytes {
+                    let pct = (p.bytes_downloaded as f64 / total.max(1) as f64 * 100.0).min(100.0);
+                    eprint!("\rDownloading {}: {:.1}%   ", p.file_name, pct);
+                }
+                if p.done {
+                    eprintln!();
+                }
+            })?;
+            let embedder = SpeakerEmbedder::load(&spk_path)?;
+            let emb = embedder.embed(&samples_16k)?;
+            let mut store = SpeakerStore::open(config::speakers_path());
+            store.upsert(name, emb, 1)?;
+            println!("Enrolled speaker \"{name}\" from {wav_path} ({dur_s:.2}s)");
+            Ok(())
+        }
+        "--list-speakers" => {
+            let store = SpeakerStore::open(config::speakers_path());
+            if store.speakers().is_empty() {
+                println!("No saved speaker voiceprints yet.");
+            } else {
+                println!("Saved speakers ({}):", store.speakers().len());
+                for s in store.speakers() {
+                    println!(
+                        "  {} (dim={}, samples={})",
+                        s.name,
+                        s.embedding.len(),
+                        s.sample_count
+                    );
+                }
+            }
+            Ok(())
+        }
+        "--forget-speaker" => {
+            let name = args
+                .get(1)
+                .ok_or_else(|| "missing speaker name after --forget-speaker".to_string())?;
+            let mut store = SpeakerStore::open(config::speakers_path());
+            if store.forget(name)? {
+                println!("Removed saved speaker \"{name}\".");
+            } else {
+                println!("Speaker \"{name}\" was not found.");
             }
             Ok(())
         }

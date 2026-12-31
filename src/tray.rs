@@ -41,6 +41,7 @@ pub const CMD_OPEN_LOG: usize = 1013;
 pub const CMD_STOP_MEETING: usize = 1014;
 pub const CMD_OPEN_MEETINGS_DIR: usize = 1015;
 pub const CMD_MEETING_SYSTEM_AUDIO: usize = 1016;
+pub const CMD_LABEL_LAST_SPEAKERS: usize = 1017;
 pub const CMD_RECENT_BASE: usize = 2000;
 pub const CMD_SUGGESTION_BASE: usize = 2100;
 pub const CMD_PILL_POS_BASE: usize = 2200;
@@ -125,6 +126,7 @@ impl TrayIcon {
         meeting_active_label: Option<&str>,
         audio_apps: &[AudioAppTarget],
         recent_meetings: &[PathBuf],
+        has_last_meeting_speakers: bool,
         warm_pre_roll: bool,
         earcons_enabled: bool,
         startup_enabled: bool,
@@ -235,6 +237,15 @@ impl TrayIcon {
                     MF_POPUP,
                     sub.0 as usize,
                     PCWSTR(wide("Recent Meetings").as_ptr()),
+                );
+            }
+
+            if has_last_meeting_speakers {
+                let _ = AppendMenuW(
+                    menu,
+                    MF_STRING,
+                    CMD_LABEL_LAST_SPEAKERS,
+                    PCWSTR(wide("Label Last Meeting Speakers").as_ptr()),
                 );
             }
 

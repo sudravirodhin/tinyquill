@@ -1,4 +1,5 @@
 use crate::audio::{AudioChunk, MonoResampler, TARGET_SAMPLE_RATE};
+use crate::config::TrailingEllipsis;
 use crate::dictionary::{AutoFix, CandidateSuggestion, Dictionary};
 use std::fs;
 use std::path::Path;
@@ -39,10 +40,40 @@ pub struct DictationJob {
     pub audio_rx: Receiver<AudioChunk>,
     pub language: String,
     pub hotword_score: f32,
+    pub trailing_ellipsis: TrailingEllipsis,
     pub dictionary: Arc<Dictionary>,
     pub cancel: Arc<AtomicBool>,
     pub on_preview: Box<dyn Fn(String) + Send>,
     pub on_done: Box<dyn FnOnce(Result<TranscriptOutcome, String>, u64) + Send>,
+}
+
+/// Normalize a trailing `...` or `…` emitted by `tinyasr`'s end-of-turn head.
+pub fn normalize_trailing_ellipsis(text: &str, mode: TrailingEllipsis) -> String {
+    if mode == TrailingEllipsis::Keep {
+        return text.to_string();
+    }
+    let rtrimmed = text.trim_end();
+    let base = if let Some(b) = rtrimmed.strip_suffix("...") {
+        b
+    } else if let Some(b) = rtrimmed.strip_suffix('…') {
+        b
+    } else {
+        return text.to_string();
+    };
+    let trimmed = base.trim_end();
+    match mode {
+        TrailingEllipsis::Keep => text.to_string(),
+        TrailingEllipsis::Strip => trimmed.to_string(),
+        TrailingEllipsis::Period => {
+            if trimmed.is_empty() || !trimmed.chars().any(|c| c.is_alphanumeric()) {
+                String::new()
+            } else if trimmed.ends_with('.') || trimmed.ends_with('?') || trimmed.ends_with('!') {
+                trimmed.to_string()
+            } else {
+                format!("{trimmed}.")
+            }
+        }
+    }
 }
 
 enum WorkerCommand {
@@ -154,8 +185,13 @@ fn run_session(models: &Arc<tinyasr::Models>, job: DictationJob) {
             preview.extend(open.iter().cloned());
             preview.extend(tail.iter().cloned());
             let text = join_words(&preview);
-            if !text.is_empty() {
-                (job.on_preview)(text);
+            let shown = if job.trailing_ellipsis == TrailingEllipsis::Keep {
+                text
+            } else {
+                normalize_trailing_ellipsis(&text, TrailingEllipsis::Strip)
+            };
+            if !shown.is_empty() {
+                (job.on_preview)(shown);
             }
         }
     }
@@ -168,10 +204,11 @@ fn run_session(models: &Arc<tinyasr::Models>, job: DictationJob) {
     apply_events(final_events, &mut committed, &mut open, &mut tail);
     let raw = join_words(&committed);
     let processed = job.dictionary.process(raw.trim());
+    let final_text = normalize_trailing_ellipsis(&processed.text, job.trailing_ellipsis);
     let elapsed_ms = started.elapsed().as_millis() as u64;
     (job.on_done)(
         Ok(TranscriptOutcome {
-            text: processed.text,
+            text: final_text,
             auto_fixes: processed.auto_fixes,
             suggestions: processed.suggestions,
         }),
@@ -242,7 +279,7 @@ pub fn transcribe_wav_file(
     })
 }
 
-fn decode_wav_to_16k_mono(bytes: &[u8]) -> Result<(Vec<f32>, f64), String> {
+pub(crate) fn decode_wav_to_16k_mono(bytes: &[u8]) -> Result<(Vec<f32>, f64), String> {
     if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
         return Err("invalid WAV header (expected RIFF/WAVE)".to_string());
     }
@@ -327,5 +364,41 @@ mod tests {
             tinyasr::Word { text: "!".into(), start: 1.0, end: 1.1, join: true },
         ];
         assert_eq!(join_words(&ws), "Hello world.\nNext line!");
+    }
+
+    #[test]
+    fn normalize_trailing_ellipsis_handles_all_modes_and_edge_cases() {
+        assert_eq!(
+            normalize_trailing_ellipsis("Let's grab coffee...", TrailingEllipsis::Period),
+            "Let's grab coffee."
+        );
+        assert_eq!(
+            normalize_trailing_ellipsis("Trailing unicode…", TrailingEllipsis::Period),
+            "Trailing unicode."
+        );
+        assert_eq!(
+            normalize_trailing_ellipsis("Wait...", TrailingEllipsis::Strip),
+            "Wait"
+        );
+        assert_eq!(
+            normalize_trailing_ellipsis("Wait...", TrailingEllipsis::Keep),
+            "Wait..."
+        );
+        assert_eq!(
+            normalize_trailing_ellipsis("...", TrailingEllipsis::Period),
+            ""
+        );
+        assert_eq!(
+            normalize_trailing_ellipsis("Hello?...", TrailingEllipsis::Period),
+            "Hello?"
+        );
+        assert_eq!(
+            normalize_trailing_ellipsis("Done.", TrailingEllipsis::Period),
+            "Done."
+        );
+        assert_eq!(
+            normalize_trailing_ellipsis("Done.", TrailingEllipsis::Strip),
+            "Done."
+        );
     }
 }

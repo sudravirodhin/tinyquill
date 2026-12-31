@@ -1,4 +1,5 @@
 use crate::config::Config;
+use crate::diarization::{SPEAKER_MODEL_NAME, SPEAKER_MODEL_URL};
 use flate2::read::GzDecoder;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Write};
@@ -64,6 +65,76 @@ where
     }
 
     Ok(model_paths(models_dir, cfg))
+}
+
+pub fn speaker_model_path(models_dir: &Path) -> PathBuf {
+    models_dir.join(SPEAKER_MODEL_NAME)
+}
+
+/// Download the raw Apache-2.0 ONNX speaker-embedding model if absent (lazy-loaded on Meeting Mode).
+pub fn ensure_speaker_model<F>(models_dir: &Path, mut on_progress: F) -> Result<PathBuf, String>
+where
+    F: FnMut(DownloadProgress),
+{
+    fs::create_dir_all(models_dir)
+        .map_err(|e| format!("failed to create {}: {e}", models_dir.display()))?;
+    let dest = speaker_model_path(models_dir);
+    if dest.is_file() && fs::metadata(&dest).map(|m| m.len() > 0).unwrap_or(false) {
+        return Ok(dest);
+    }
+
+    tracing::info!("downloading {SPEAKER_MODEL_URL} -> {}", dest.display());
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(20))
+        .timeout_read(Duration::from_secs(120))
+        .build();
+    let resp = agent
+        .get(SPEAKER_MODEL_URL)
+        .call()
+        .map_err(|e| format!("download failed for {SPEAKER_MODEL_URL}: {e}"))?;
+    let total = resp
+        .header("content-length")
+        .and_then(|v| v.parse::<u64>().ok());
+
+    on_progress(DownloadProgress {
+        file_name: SPEAKER_MODEL_NAME.to_string(),
+        bytes_downloaded: 0,
+        total_bytes: total,
+        done: false,
+    });
+
+    let tmp_path = dest.with_extension("onnx.tmp");
+    let result = (|| -> Result<(), String> {
+        let mut reader = CountingReader {
+            inner: resp.into_reader(),
+            downloaded: 0,
+            total,
+            last_reported: 0,
+            file_name: SPEAKER_MODEL_NAME.to_string(),
+            on_progress: |p| on_progress(p),
+        };
+        let out_file = File::create(&tmp_path)
+            .map_err(|e| format!("failed to create {}: {e}", tmp_path.display()))?;
+        let mut writer = BufWriter::new(out_file);
+        io::copy(&mut reader, &mut writer)
+            .map_err(|e| format!("failed to write {SPEAKER_MODEL_NAME}: {e}"))?;
+        writer
+            .flush()
+            .map_err(|e| format!("failed to flush {}: {e}", tmp_path.display()))?;
+        drop(writer);
+        if dest.exists() {
+            let _ = fs::remove_file(&dest);
+        }
+        fs::rename(&tmp_path, &dest)
+            .map_err(|e| format!("failed to move {} -> {}: {e}", tmp_path.display(), dest.display()))?;
+        Ok(())
+    })();
+
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    result?;
+    Ok(dest)
 }
 
 struct CountingReader<R, F> {
