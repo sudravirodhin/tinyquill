@@ -3,6 +3,7 @@
 mod asr;
 mod audio;
 mod config;
+mod diarization;
 mod dictionary;
 mod history;
 mod hotkey;
@@ -10,6 +11,7 @@ mod meeting;
 mod models;
 mod overlay;
 mod paste;
+mod speakers;
 mod startup;
 mod tray;
 
@@ -19,11 +21,13 @@ use audio::loopback::{self, AudioAppTarget, LoopbackTarget};
 use audio::mic::{MicCapture, SubscriberId};
 use audio::AudioChunk;
 use config::{ConfigManager, MicMode, PillPosition};
+use diarization::SpeakerEmbedder;
 use dictionary::{AutoFix, DictionaryManager, SuggestionStore};
 use history::HistoryStore;
 use hotkey::{HotkeyAction, HotkeyHook};
-use meeting::{MeetingRecorder, MeetingStartParams};
+use meeting::{MeetingDiarizationConfig, MeetingRecorder, MeetingStartParams};
 use overlay::{OverlayPill, PillState};
+use speakers::{LabelFileWatcher, LastMeetingSpeakers, SpeakerStore};
 use std::cell::RefCell;
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
@@ -36,7 +40,8 @@ use std::thread;
 use std::time::Duration;
 use tray::{
     TrayIcon, TrayState, CMD_COPY_LAST, CMD_DISMISS_SUGGESTIONS, CMD_IGNORE_LAST_AUTOFIX,
-    CMD_MEETING_APP_BASE, CMD_MEETING_SYSTEM_AUDIO, CMD_OPEN_CONFIG, CMD_OPEN_DICTIONARY,
+    CMD_LABEL_LAST_SPEAKERS, CMD_MEETING_APP_BASE, CMD_MEETING_SYSTEM_AUDIO, CMD_OPEN_CONFIG,
+    CMD_OPEN_DICTIONARY,
     CMD_OPEN_LOG, CMD_OPEN_MEETINGS_DIR, CMD_OPEN_MODELS, CMD_PILL_POS_BASE, CMD_QUIT,
     CMD_RECENT_BASE, CMD_RECENT_MEETING_BASE, CMD_SCAN_HISTORY, CMD_STOP_MEETING,
     CMD_SUGGESTION_BASE, CMD_TOGGLE_DICTATION, CMD_TOGGLE_EARCONS, CMD_TOGGLE_PRE_ROLL,
@@ -68,6 +73,10 @@ enum AppEvent {
     MeetingToastExpired { generation: u64 },
     MeetingIdleStop,
     MeetingError(String),
+    SpeakerModelReady {
+        pending_target: LoopbackTarget,
+        result: Result<Arc<SpeakerEmbedder>, String>,
+    },
 }
 
 enum SessionState {
@@ -107,6 +116,9 @@ struct AppState {
     models: Option<Arc<tinyasr::Models>>,
     worker: Option<DictationWorker>,
     meeting: Option<MeetingRecorder>,
+    speaker_embedder: Option<Arc<SpeakerEmbedder>>,
+    speaker_model_loading: bool,
+    label_watcher: LabelFileWatcher,
     toast_gen: u64,
     cached_audio_apps: Vec<AudioAppTarget>,
     cached_recent_meetings: Vec<PathBuf>,
@@ -184,14 +196,19 @@ fn run_cli(args: &[String]) -> Result<(), String> {
             println!("TinyQuill — offline Windows dictation powered by TinyASR");
             println!("Usage:");
             println!("  tinyquill.exe                    Launch system tray app");
-            println!("  tinyquill.exe --download-models  Download & unpack TinyASR models");
+            println!("  tinyquill.exe --download-models [--with-diarization]");
             println!("  tinyquill.exe --transcribe-wav <path>");
             println!("  tinyquill.exe --scan-suggestions Scan history.jsonl for near-miss suggestions");
             println!("  tinyquill.exe --list-audio-apps  List active Windows render audio sessions");
+            println!("  tinyquill.exe --label-speaker <\"Speaker 1\"> <\"Name\">");
+            println!("  tinyquill.exe --enroll-speaker <\"Name\"> <path.wav>");
+            println!("  tinyquill.exe --list-speakers    List saved speaker voiceprints");
+            println!("  tinyquill.exe --forget-speaker <\"Name\">");
             println!("  tinyquill.exe --smoke-check      Verify config, earcons, and model load");
             Ok(())
         }
         "--download-models" => {
+            let with_diarization = args.iter().any(|a| a == "--with-diarization");
             let (cfg, cfg_path) = config::load_or_create()?;
             let mdir = config::models_dir();
             println!("Config: {}", cfg_path.display());
@@ -211,6 +228,103 @@ fn run_cli(args: &[String]) -> Result<(), String> {
             println!("VAD model: {}", paths.vad.display());
             if let Some(para) = paths.para {
                 println!("Paragraph model: {}", para.display());
+            }
+            if with_diarization {
+                let spk_path = models::ensure_speaker_model(&mdir, |p| {
+                    if let Some(total) = p.total_bytes {
+                        let pct = (p.bytes_downloaded as f64 / total.max(1) as f64 * 100.0).min(100.0);
+                        eprint!("\rDownloading {}: {:.1}%   ", p.file_name, pct);
+                    } else {
+                        eprint!("\rDownloading {}: {:.2} MiB   ", p.file_name, p.bytes_downloaded as f64 / 1_048_576.0);
+                    }
+                    if p.done {
+                        eprintln!();
+                    }
+                })?;
+                println!("Speaker model: {}", spk_path.display());
+            }
+            Ok(())
+        }
+        "--label-speaker" => {
+            let old_label = args
+                .get(1)
+                .ok_or_else(|| "missing current speaker label (e.g., \"Speaker 1\")".to_string())?;
+            let new_name = args
+                .get(2)
+                .ok_or_else(|| "missing new speaker name after label".to_string())?;
+            let mut store = SpeakerStore::open(config::speakers_path());
+            let last_path = config::last_meeting_speakers_path();
+            let applied = speakers::apply_speaker_labels(
+                &mut store,
+                &last_path,
+                &[(old_label.clone(), new_name.clone())],
+            )?;
+            if applied.is_empty() {
+                return Err(format!(
+                    "speaker \"{old_label}\" not found in last diarized meeting ({})",
+                    last_path.display()
+                ));
+            }
+            if let Some(updated) = LastMeetingSpeakers::load(&last_path) {
+                let _ = speakers::write_label_template(&config::label_speakers_path(), &updated);
+            }
+            for (from, to, lines) in applied {
+                println!("Saved voiceprint \"{to}\" and updated {lines} line(s) (\"{from}\" -> \"{to}\")");
+            }
+            Ok(())
+        }
+        "--enroll-speaker" => {
+            let name = args
+                .get(1)
+                .ok_or_else(|| "missing speaker name after --enroll-speaker".to_string())?;
+            let wav_path = args
+                .get(2)
+                .ok_or_else(|| "missing WAV file path after speaker name".to_string())?;
+            let bytes = fs::read(wav_path)
+                .map_err(|e| format!("failed to read {wav_path}: {e}"))?;
+            let (samples_16k, dur_s) = asr::decode_wav_to_16k_mono(&bytes)?;
+            let spk_path = models::ensure_speaker_model(&config::models_dir(), |p| {
+                if let Some(total) = p.total_bytes {
+                    let pct = (p.bytes_downloaded as f64 / total.max(1) as f64 * 100.0).min(100.0);
+                    eprint!("\rDownloading {}: {:.1}%   ", p.file_name, pct);
+                }
+                if p.done {
+                    eprintln!();
+                }
+            })?;
+            let embedder = SpeakerEmbedder::load(&spk_path)?;
+            let emb = embedder.embed(&samples_16k)?;
+            let mut store = SpeakerStore::open(config::speakers_path());
+            store.upsert(name, emb, 1)?;
+            println!("Enrolled speaker \"{name}\" from {wav_path} ({dur_s:.2}s)");
+            Ok(())
+        }
+        "--list-speakers" => {
+            let store = SpeakerStore::open(config::speakers_path());
+            if store.speakers().is_empty() {
+                println!("No saved speaker voiceprints yet.");
+            } else {
+                println!("Saved speakers ({}):", store.speakers().len());
+                for s in store.speakers() {
+                    println!(
+                        "  {} (dim={}, samples={})",
+                        s.name,
+                        s.embedding.len(),
+                        s.sample_count
+                    );
+                }
+            }
+            Ok(())
+        }
+        "--forget-speaker" => {
+            let name = args
+                .get(1)
+                .ok_or_else(|| "missing speaker name after --forget-speaker".to_string())?;
+            let mut store = SpeakerStore::open(config::speakers_path());
+            if store.forget(name)? {
+                println!("Removed saved speaker \"{name}\".");
+            } else {
+                println!("Speaker \"{name}\" was not found.");
             }
             Ok(())
         }
@@ -405,6 +519,9 @@ fn run_tray_app() -> Result<(), String> {
             models: None,
             worker: None,
             meeting: None,
+            speaker_embedder: None,
+            speaker_model_loading: false,
+            label_watcher: LabelFileWatcher::new(config::label_speakers_path()),
             toast_gen: 0,
             cached_audio_apps: Vec::new(),
             cached_recent_meetings: Vec::new(),
@@ -608,6 +725,28 @@ fn drain_events() {
                         stop_meeting(app, true);
                     }
                 }
+                AppEvent::SpeakerModelReady {
+                    pending_target,
+                    result,
+                } => {
+                    app.speaker_model_loading = false;
+                    let embedder = match result {
+                        Ok(emb) => {
+                            app.speaker_embedder = Some(Arc::clone(&emb));
+                            Some(emb)
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                "speaker diarization unavailable ({e}); continuing with app label"
+                            );
+                            None
+                        }
+                    };
+                    if matches!(app.session, SessionState::Idle) {
+                        app.overlay.hide();
+                    }
+                    start_meeting_with_embedder(app, pending_target, embedder);
+                }
             }
         }
     });
@@ -739,6 +878,7 @@ fn start_dictation(app: &mut AppState, hands_free: bool) {
     }
     let language = app.cfg_mgr.current().language.clone();
     let hotword_score = app.cfg_mgr.current().hotword_score;
+    let trailing_ellipsis = app.cfg_mgr.current().trailing_ellipsis;
     let tx_preview = app.event_tx.clone();
     let tx_done = app.event_tx.clone();
     if let Some(worker) = app.worker.as_ref() {
@@ -746,6 +886,7 @@ fn start_dictation(app: &mut AppState, hands_free: bool) {
             audio_rx,
             language,
             hotword_score,
+            trailing_ellipsis,
             dictionary: app.dict_mgr.current(),
             cancel,
             on_preview: Box::new(move |text| {
@@ -896,18 +1037,110 @@ fn toggle_meeting_hotkey(app: &mut AppState) {
     start_meeting(app, target);
 }
 
+fn check_and_apply_speaker_labels(app: &mut AppState) {
+    let mut store = SpeakerStore::open(config::speakers_path());
+    match app
+        .label_watcher
+        .check_and_apply(&mut store, &config::last_meeting_speakers_path())
+    {
+        Ok(applied) => {
+            for (from, to, lines) in applied {
+                tracing::info!(
+                    "speaker label applied: \"{from}\" -> \"{to}\" ({lines} line(s) rewritten)"
+                );
+            }
+        }
+        Err(e) => {
+            tracing::warn!("failed to apply label_speakers.txt: {e}");
+        }
+    }
+}
+
 fn start_meeting(app: &mut AppState, target: LoopbackTarget) {
     reload_config_if_changed(app);
+    check_and_apply_speaker_labels(app);
+    if app.meeting.is_some() || app.speaker_model_loading {
+        return;
+    }
+    if app.models.is_none() {
+        tracing::info!("meeting start requested before models finished loading");
+        return;
+    }
+    if !app.cfg_mgr.current().meetings.diarization {
+        start_meeting_with_embedder(app, target, None);
+        return;
+    }
+    if let Some(emb) = app.speaker_embedder.as_ref().map(Arc::clone) {
+        start_meeting_with_embedder(app, target, Some(emb));
+        return;
+    }
+
+    // Lazily download/load the Apache-2.0 speaker model on a background thread so UI stays responsive.
+    app.speaker_model_loading = true;
+    let mdir = app.models_dir.clone();
+    let h_raw = app.hwnd.0 as isize;
+    let tx_done = app.event_tx.clone();
+    let tx_prog = app.event_tx.clone();
+    app.overlay
+        .update(PillState::Downloading, "Loading speaker model...");
+    let spawn_res = thread::Builder::new()
+        .name("tinyquill-speaker-boot".into())
+        .spawn(move || {
+            let h = HWND(h_raw as *mut _);
+            let res = (|| -> Result<Arc<SpeakerEmbedder>, String> {
+                let path = models::ensure_speaker_model(&mdir, |p| {
+                    let msg = if let Some(total) = p.total_bytes {
+                        let pct = (p.bytes_downloaded as f64 / total.max(1) as f64 * 100.0).min(100.0);
+                        format!("Downloading speaker model ({pct:.0}%)")
+                    } else {
+                        "Downloading speaker model...".to_string()
+                    };
+                    post_event(h, &tx_prog, AppEvent::DownloadProgress(msg));
+                })?;
+                SpeakerEmbedder::load(&path)
+            })();
+            post_event(
+                h,
+                &tx_done,
+                AppEvent::SpeakerModelReady {
+                    pending_target: target,
+                    result: res,
+                },
+            );
+        });
+    if spawn_res.is_err() {
+        app.speaker_model_loading = false;
+        app.overlay.hide();
+    }
+}
+
+fn start_meeting_with_embedder(
+    app: &mut AppState,
+    target: LoopbackTarget,
+    embedder: Option<Arc<SpeakerEmbedder>>,
+) {
     if app.meeting.is_some() {
         return;
     }
     let Some(models) = app.models.as_ref().map(Arc::clone) else {
-        tracing::info!("meeting start requested before models finished loading");
         return;
     };
     if app.dict_mgr.reload_if_changed(app.cfg_mgr.current()) {
         app.suggestions.prune_known(&app.dict_mgr.current());
     }
+
+    let diarization = embedder.map(|emb| {
+        let store = SpeakerStore::open(config::speakers_path());
+        let cfg = &app.cfg_mgr.current().meetings;
+        MeetingDiarizationConfig {
+            embedder: emb,
+            saved_speakers: store.speakers().to_vec(),
+            threshold: cfg.diarization_threshold,
+            min_diarization_ms: cfg.min_diarization_ms as u64,
+            last_speakers_path: config::last_meeting_speakers_path(),
+            label_file_path: config::label_speakers_path(),
+        }
+    });
 
     let output_dir = config::meetings_output_dir(app.cfg_mgr.current());
     let params = MeetingStartParams {
@@ -918,6 +1151,7 @@ fn start_meeting(app: &mut AppState, target: LoopbackTarget) {
         output_dir,
         idle_stop_minutes: app.cfg_mgr.current().meetings.idle_stop_minutes,
         target: target.clone(),
+        diarization,
     };
 
     let h_raw = app.hwnd.0 as isize;
@@ -972,6 +1206,7 @@ fn stop_meeting(app: &mut AppState, show_toast: bool) {
     }
     match result {
         Ok(path) => {
+            app.label_watcher.mark_current();
             let fname = path
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -999,6 +1234,7 @@ fn show_tray_menu() {
             return;
         };
         reload_config_if_changed(app);
+        check_and_apply_speaker_labels(app);
         let is_recording = matches!(
             app.session,
             SessionState::Recording { .. } | SessionState::TailHold { .. }
@@ -1024,6 +1260,8 @@ fn show_tray_menu() {
         }
         let meetings_dir = config::meetings_output_dir(app.cfg_mgr.current());
         app.cached_recent_meetings = meeting::list_recent_meetings(&meetings_dir, 10);
+        let has_last_speakers = LastMeetingSpeakers::load(&config::last_meeting_speakers_path())
+            .is_some_and(|l| !l.speakers.is_empty());
 
         let startup_enabled = startup::is_enabled();
         let recent = app.history.recent(10);
@@ -1034,6 +1272,7 @@ fn show_tray_menu() {
             meeting_label.as_deref(),
             &app.cached_audio_apps,
             &app.cached_recent_meetings,
+            has_last_speakers,
             app.cfg_mgr.current().mic_mode == MicMode::WarmPreRoll,
             app.cfg_mgr.current().earcons.enabled,
             startup_enabled,
@@ -1130,6 +1369,16 @@ fn show_tray_menu() {
                 let dir = config::meetings_output_dir(app.cfg_mgr.current());
                 let _ = fs::create_dir_all(&dir);
                 open_with_shell(&dir);
+            }
+            CMD_LABEL_LAST_SPEAKERS => {
+                let label_path = app.label_watcher.path().to_path_buf();
+                if let Some(last) = LastMeetingSpeakers::load(&config::last_meeting_speakers_path())
+                    && !last.speakers.is_empty()
+                {
+                    let _ = speakers::write_label_template(&label_path, &last);
+                    app.label_watcher.mark_current();
+                    open_with_shell(&label_path);
+                }
             }
             CMD_OPEN_MODELS => {
                 open_with_shell(&app.models_dir);

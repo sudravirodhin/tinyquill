@@ -2,7 +2,9 @@ use crate::asr::join_words;
 use crate::audio::loopback::{LoopbackCapture, LoopbackTarget};
 use crate::audio::mic::{MicCapture, SubscriberId};
 use crate::audio::AudioChunk;
+use crate::diarization::{refine_remote_utterances, AudioRingBuffer, OnlineDiarizer, SpeakerEmbedder};
 use crate::dictionary::Dictionary;
+use crate::speakers::{write_label_template, LastMeetingSpeakers, SavedSpeaker};
 use chrono::{DateTime, Local};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -13,12 +15,15 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MeetingUtterance {
     pub offset_ms: u64,
+    pub end_offset_ms: u64,
     pub seq: u64,
     pub speaker: String,
+    pub is_local_mic: bool,
     pub text: String,
+    pub embedding: Option<Vec<f32>>,
 }
 
 /// Sanitize an application label into a safe lowercase filename slug.
@@ -162,6 +167,15 @@ pub fn list_recent_meetings(dir: &Path, limit: usize) -> Vec<PathBuf> {
     files.into_iter().take(limit).map(|(_, p)| p).collect()
 }
 
+pub struct MeetingDiarizationConfig {
+    pub embedder: Arc<SpeakerEmbedder>,
+    pub saved_speakers: Vec<SavedSpeaker>,
+    pub threshold: f32,
+    pub min_diarization_ms: u64,
+    pub last_speakers_path: PathBuf,
+    pub label_file_path: PathBuf,
+}
+
 pub struct MeetingStartParams {
     pub models: Arc<tinyasr::Models>,
     pub language: String,
@@ -170,6 +184,7 @@ pub struct MeetingStartParams {
     pub output_dir: PathBuf,
     pub idle_stop_minutes: u32,
     pub target: LoopbackTarget,
+    pub diarization: Option<MeetingDiarizationConfig>,
 }
 
 /// Active dual-stream meeting recorder (`[You]` mic + `[<App>]`/`[System]` WASAPI loopback).
@@ -248,6 +263,7 @@ impl MeetingRecorder {
         let mic_asr_handle = spawn_meeting_asr_thread(
             "tinyquill-meeting-mic",
             "You".to_string(),
+            true,
             Arc::clone(&params.models),
             params.language.clone(),
             params.hotword_score,
@@ -257,11 +273,22 @@ impl MeetingRecorder {
             Arc::clone(&seq_counter),
             Arc::clone(&last_activity_ms),
             started_instant,
+            None,
         )?;
+
+        let writer_diarization = params.diarization.as_ref().map(|d| {
+            (
+                d.saved_speakers.clone(),
+                d.threshold,
+                d.last_speakers_path.clone(),
+                d.label_file_path.clone(),
+            )
+        });
 
         let loopback_asr_handle = spawn_meeting_asr_thread(
             "tinyquill-meeting-loopback",
             target_label.clone(),
+            false,
             Arc::clone(&params.models),
             params.language,
             params.hotword_score,
@@ -271,6 +298,7 @@ impl MeetingRecorder {
             seq_counter,
             Arc::clone(&last_activity_ms),
             started_instant,
+            params.diarization,
         )?;
 
         let writer_path = output_path.clone();
@@ -287,6 +315,7 @@ impl MeetingRecorder {
                     writer_idle,
                     last_activity_ms,
                     utterance_rx,
+                    writer_diarization,
                     Box::new(on_idle_timeout),
                 )
             })
@@ -347,6 +376,7 @@ impl MeetingRecorder {
 fn spawn_meeting_asr_thread(
     name: &str,
     speaker: String,
+    is_local_mic: bool,
     models: Arc<tinyasr::Models>,
     language: String,
     hotword_score: f32,
@@ -356,12 +386,14 @@ fn spawn_meeting_asr_thread(
     seq_counter: Arc<AtomicU64>,
     last_activity_ms: Arc<AtomicU64>,
     started_instant: Instant,
+    diarization: Option<MeetingDiarizationConfig>,
 ) -> Result<JoinHandle<()>, String> {
     thread::Builder::new()
         .name(name.into())
         .spawn(move || {
             run_meeting_asr_stream(
                 speaker,
+                is_local_mic,
                 models,
                 language,
                 hotword_score,
@@ -371,6 +403,7 @@ fn spawn_meeting_asr_thread(
                 seq_counter,
                 last_activity_ms,
                 started_instant,
+                diarization,
             );
         })
         .map_err(|e| format!("failed to spawn {name}: {e}"))
@@ -379,6 +412,7 @@ fn spawn_meeting_asr_thread(
 #[allow(clippy::too_many_arguments)]
 fn run_meeting_asr_stream(
     speaker: String,
+    is_local_mic: bool,
     models: Arc<tinyasr::Models>,
     language: String,
     hotword_score: f32,
@@ -388,6 +422,7 @@ fn run_meeting_asr_stream(
     seq_counter: Arc<AtomicU64>,
     last_activity_ms: Arc<AtomicU64>,
     started_instant: Instant,
+    diarization: Option<MeetingDiarizationConfig>,
 ) {
     let mut session = match tinyasr::Session::new(&models, &language, tinyasr::Options::default()) {
         Ok(s) => s,
@@ -403,7 +438,12 @@ fn run_meeting_asr_stream(
         session.set_context_phrases(&refs, hotword_score);
     }
 
-    let handle_events = |events: Vec<tinyasr::Event>| {
+    let mut ring = diarization.as_ref().map(|_| AudioRingBuffer::new(30));
+    let mut online_diarizer = diarization.as_ref().map(|d| {
+        OnlineDiarizer::new(d.saved_speakers.clone(), d.threshold, speaker.clone())
+    });
+
+    let mut handle_events = |events: Vec<tinyasr::Event>, ring_ref: Option<&AudioRingBuffer>| {
         for ev in events {
             match ev {
                 tinyasr::Event::Partial { open, tail } => {
@@ -423,16 +463,46 @@ fn run_meeting_asr_stream(
                         Ordering::Relaxed,
                     );
                     let offset_ms = (words[0].start.max(0.0) * 1000.0).round() as u64;
+                    let end_offset_ms = words
+                        .last()
+                        .map(|w| (w.end.max(words[0].start).max(0.0) * 1000.0).round() as u64)
+                        .unwrap_or(offset_ms);
                     let raw = join_words(&words);
                     let processed = dictionary.process(raw.trim());
                     let text = processed.text.trim().to_string();
                     if !text.is_empty() {
+                        let (label, embedding) = if let (Some(dcfg), Some(diar)) =
+                            (diarization.as_ref(), online_diarizer.as_mut())
+                        {
+                            let dur_ms = end_offset_ms.saturating_sub(offset_ms);
+                            let emb = if dur_ms >= dcfg.min_diarization_ms
+                                && let Some(rb) = ring_ref
+                                && let Some(slice) = rb.slice_ms(offset_ms, end_offset_ms)
+                            {
+                                match dcfg.embedder.embed(&slice) {
+                                    Ok(v) => Some(v),
+                                    Err(e) => {
+                                        tracing::debug!("diarization embed skipped: {e}");
+                                        None
+                                    }
+                                }
+                            } else {
+                                None
+                            };
+                            let lbl = diar.assign_live(offset_ms, end_offset_ms, emb.as_deref());
+                            (lbl, emb)
+                        } else {
+                            (speaker.clone(), None)
+                        };
                         let seq = seq_counter.fetch_add(1, Ordering::Relaxed);
                         let _ = utterance_tx.send(MeetingUtterance {
                             offset_ms,
+                            end_offset_ms,
                             seq,
-                            speaker: speaker.clone(),
+                            speaker: label,
+                            is_local_mic,
                             text,
+                            embedding,
                         });
                     }
                 }
@@ -448,11 +518,16 @@ fn run_meeting_asr_stream(
         if chunk.samples_16k.is_empty() {
             continue;
         }
-        handle_events(session.push(&chunk.samples_16k));
+        if let Some(ref mut rb) = ring {
+            rb.push(&chunk.samples_16k);
+        }
+        handle_events(session.push(&chunk.samples_16k), ring.as_ref());
     }
 
-    handle_events(session.finish());
+    handle_events(session.finish(), ring.as_ref());
 }
+
+type WriterDiarizationMeta = (Vec<SavedSpeaker>, f32, PathBuf, PathBuf);
 
 #[allow(clippy::too_many_arguments)]
 fn meeting_writer_main(
@@ -463,6 +538,7 @@ fn meeting_writer_main(
     idle_stop_minutes: u32,
     last_activity_ms: Arc<AtomicU64>,
     utterance_rx: Receiver<MeetingUtterance>,
+    diarization_meta: Option<WriterDiarizationMeta>,
     on_idle_timeout: Box<dyn FnOnce() + Send>,
 ) -> Result<PathBuf, String> {
     let mut all_utterances: Vec<MeetingUtterance> = Vec::new();
@@ -500,6 +576,27 @@ fn meeting_writer_main(
     }
 
     drop(append_file);
+
+    if let Some((saved_speakers, threshold, last_path, label_path)) = diarization_meta {
+        let summaries = refine_remote_utterances(
+            &mut all_utterances,
+            &saved_speakers,
+            threshold,
+            &target_label,
+        );
+        if !summaries.is_empty() {
+            let last = LastMeetingSpeakers {
+                transcript_path: output_path.clone(),
+                speakers: summaries,
+            };
+            if let Err(e) = last.save(&last_path) {
+                tracing::warn!("failed to save last meeting speakers: {e}");
+            }
+            if let Err(e) = write_label_template(&label_path, &last) {
+                tracing::warn!("failed to write label_speakers.txt: {e}");
+            }
+        }
+    }
 
     let ended_local = Local::now();
     let final_md = render_meeting_markdown(started_local, ended_local, &target_label, &all_utterances);
@@ -571,21 +668,30 @@ mod tests {
         let utterances = vec![
             MeetingUtterance {
                 offset_ms: 12_000,
+                end_offset_ms: 13_500,
                 seq: 3,
                 speaker: "You".into(),
+                is_local_mic: true,
                 text: "Sounds good.".into(),
+                embedding: None,
             },
             MeetingUtterance {
                 offset_ms: 5_000,
+                end_offset_ms: 7_000,
                 seq: 2,
                 speaker: "Discord".into(),
+                is_local_mic: false,
                 text: "Second at same offset.".into(),
+                embedding: None,
             },
             MeetingUtterance {
                 offset_ms: 5_000,
+                end_offset_ms: 6_500,
                 seq: 1,
                 speaker: "You".into(),
+                is_local_mic: true,
                 text: "First at same offset.".into(),
+                embedding: None,
             },
         ];
 
