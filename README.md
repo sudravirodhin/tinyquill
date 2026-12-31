@@ -1,6 +1,6 @@
 # TinyQuill
 
-A lightweight, native Rust, 100% offline Windows system-tray dictation and per-app meeting transcription app powered by [tinyasr](https://github.com/dkaraush/tinyasr) (zero Electron, zero WebView, zero cloud telemetry).
+A free, no-frills, native Rust, 100% offline dictation and meeting-transcription tool with speaker diarization powered by [tinyasr](https://github.com/dkaraush/tinyasr) — Windows system-tray app plus experimental macOS & Linux CLI/IPC support. Zero subscriptions, zero Electron/WebView, zero cloud telemetry, and open source for inspection.
 
 ## Quick Start (Download & Run)
 
