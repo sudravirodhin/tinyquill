@@ -1,8 +1,11 @@
 package com.sudravirodhin.tinyquill.ui
 
+import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.provider.Settings
+import android.speech.RecognizerIntent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -65,6 +68,19 @@ fun SettingsScreen(
     val modelState by modelManager.state.collectAsState()
     val isModelLoaded by dictationController.isModelLoaded.collectAsState()
     val context = LocalContext.current
+
+    val voiceSheetLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val first = result.data
+                ?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+                ?.firstOrNull()
+            if (!first.isNullOrBlank()) {
+                onStatusMessage("Voice sheet heard: \"$first\"")
+            }
+        }
+    }
 
     var showExcludedAppsDialog by remember { mutableStateOf(false) }
 
@@ -157,29 +173,24 @@ fun SettingsScreen(
                     fontWeight = FontWeight.SemiBold,
                 )
                 Text(
-                    text = "Use TinyQuill Offline Speech with third-party keyboards (HeliBoard, FlorisBoard) and apps that invoke Android voice input.",
+                    text = "Registered as an offline RecognitionService and ACTION_RECOGNIZE_SPEECH handler for compatible third-party keyboards (HeliBoard, FlorisBoard) and voice-search apps.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 FilledTonalButton(
                     onClick = {
-                        val candidates = listOf(
-                            Intent(Settings.ACTION_VOICE_INPUT_SETTINGS),
-                            Intent(Settings.ACTION_INPUT_METHOD_SETTINGS),
-                            Intent(Settings.ACTION_SETTINGS),
+                        val intent = Intent(context, RecognizeSpeechActivity::class.java).putExtra(
+                            RecognizerIntent.EXTRA_PROMPT,
+                            "Test TinyQuill offline speech",
                         )
-                        val launched = candidates.any { intent ->
-                            runCatching {
-                                context.startActivity(intent)
-                                true
-                            }.getOrDefault(false)
-                        }
-                        if (!launched) {
-                            onStatusMessage("Could not open Voice Input settings")
+                        runCatching {
+                            voiceSheetLauncher.launch(intent)
+                        }.onFailure {
+                            onStatusMessage("Could not launch Voice Sheet")
                         }
                     },
                 ) {
-                    Text("Open Voice Input Settings")
+                    Text("Test Voice Sheet")
                 }
             }
         }

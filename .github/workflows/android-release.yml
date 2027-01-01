@@ -30,7 +30,9 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
-          cache: gradle
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
 
       - name: Set up Rust (stable + aarch64-linux-android)
         uses: dtolnay/rust-toolchain@stable
@@ -46,11 +48,13 @@ jobs:
         env:
           RUSTFLAGS: "-D warnings"
         run: |
+          cargo test -p tinyquill-core
           cargo test --manifest-path android/native/Cargo.toml
 
       - name: Build 16 KB page-aligned libtinyquill_android.so (arm64-v8a)
         run: |
-          NDK_BIN="${ANDROID_SDK_ROOT}/ndk/${NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          NDK_BIN="${SDK_ROOT}/ndk/${NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/bin"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${NDK_BIN}/aarch64-linux-android28-clang"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_AR="${NDK_BIN}/llvm-ar"
           export CC_aarch64_linux_android="${NDK_BIN}/aarch64-linux-android28-clang"
@@ -63,23 +67,23 @@ jobs:
           cp android/native/target/aarch64-linux-android/release/libtinyquill_android.so \
              android/app/src/main/jniLibs/arm64-v8a/libtinyquill_android.so
 
-          # Verify all ELF LOAD segments have >= 0x4000 (16 KB) alignment
-          "${NDK_BIN}/llvm-readelf" -l android/app/src/main/jniLibs/arm64-v8a/libtinyquill_android.so | \
-            awk '/LOAD/ {
-              align = strtonum($NF);
-              if (align < 16384) {
-                print "ERROR: ELF LOAD alignment < 16KB: " $0 > "/dev/stderr";
-                exit 1;
-              }
-              count++;
-            }
-            END {
-              if (count == 0) {
-                print "ERROR: No LOAD segments found" > "/dev/stderr";
-                exit 1;
-              }
-              print "Verified " count " ELF LOAD segments >= 0x4000 (16 KB).";
-            }'
+          # Verify all ELF LOAD segments have >= 0x4000 (16 KB) alignment (mawk-safe via python3)
+          "${NDK_BIN}/llvm-readelf" -l android/app/src/main/jniLibs/arm64-v8a/libtinyquill_android.so | python3 -c '
+          import sys
+          count = 0
+          for line in sys.stdin:
+              parts = line.split()
+              if parts and parts[0] == "LOAD":
+                  align = int(parts[-1], 0)
+                  if align < 16384:
+                      print(f"ERROR: ELF LOAD alignment < 16KB: {line.strip()}", file=sys.stderr)
+                      sys.exit(1)
+                  count += 1
+          if count == 0:
+              print("ERROR: No LOAD segments found", file=sys.stderr)
+              sys.exit(1)
+          print(f"Verified {count} ELF LOAD segments >= 0x4000 (16 KB).")
+          '
 
       - name: Configure release signing (when keystore secrets are present)
         id: signing
@@ -90,7 +94,7 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           if [ -n "${ANDROID_KEYSTORE_B64}" ] && [ -n "${ANDROID_KEYSTORE_PASSWORD}" ] && [ -n "${ANDROID_KEY_ALIAS}" ] && [ -n "${ANDROID_KEY_PASSWORD}" ]; then
-            echo "${ANDROID_KEYSTORE_B64}" | base64 --decode > "${RUNNER_TEMP}/release.jks"
+            printf '%s' "${ANDROID_KEYSTORE_B64}" | base64 --decode > "${RUNNER_TEMP}/release.jks"
             {
               echo "storeFile=${RUNNER_TEMP}/release.jks"
               echo "storePassword=${ANDROID_KEYSTORE_PASSWORD}"
@@ -112,7 +116,8 @@ jobs:
       - name: Verify 16 KB zipalign, signature, and generate SHA256SUMS.txt
         id: package
         run: |
-          BUILD_TOOLS="${ANDROID_SDK_ROOT}/build-tools/${BUILD_TOOLS_VERSION}"
+          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          BUILD_TOOLS="${SDK_ROOT}/build-tools/${BUILD_TOOLS_VERSION}"
           TAG="${GITHUB_REF_NAME}"
           if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
             TAG="${{ github.event.inputs.release_tag }}"
@@ -156,8 +161,10 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/android-v')
         uses: softprops/action-gh-release@v2
         with:
+          name: "TinyQuill Android ${{ github.ref_name }}"
+          body_path: .github/ANDROID_RELEASE_NOTES.md
           prerelease: ${{ steps.package.outputs.prerelease }}
-          generate_release_notes: true
+          make_latest: "false"
           files: |
             dist/*.apk
             dist/SHA256SUMS.txt

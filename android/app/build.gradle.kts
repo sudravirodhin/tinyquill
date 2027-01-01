@@ -26,8 +26,8 @@ android {
         applicationId = "com.sudravirodhin.tinyquill"
         minSdk = 28
         targetSdk = 35
-        versionCode = 4
-        versionName = "0.1.0-alpha.4"
+        versionCode = 5
+        versionName = "0.1.0-beta.1"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
