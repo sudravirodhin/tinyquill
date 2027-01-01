@@ -2,12 +2,15 @@ package com.sudravirodhin.tinyquill.service
 
 import android.accessibilityservice.AccessibilityService
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.res.Configuration
 import android.graphics.Rect
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PersistableBundle
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
@@ -17,8 +20,10 @@ import com.sudravirodhin.tinyquill.TinyQuillApplication
 import com.sudravirodhin.tinyquill.engine.InsertionOutcome
 import com.sudravirodhin.tinyquill.overlay.FloatingPillOverlay
 import com.sudravirodhin.tinyquill.settings.AppSettings
+import com.sudravirodhin.tinyquill.text.ClipboardPrivacyPolicy
 import com.sudravirodhin.tinyquill.text.CursorSpliceResult
 import com.sudravirodhin.tinyquill.text.InsertionStrategy
+import com.sudravirodhin.tinyquill.text.PostPasteClipboardAction
 import com.sudravirodhin.tinyquill.text.SensitiveFieldDetector
 import com.sudravirodhin.tinyquill.text.TextFormatting
 import kotlinx.coroutines.CoroutineScope
@@ -453,20 +458,48 @@ class TinyQuillAccessibilityService : AccessibilityService() {
             null
         }
 
-        clipboard?.setPrimaryClip(ClipData.newPlainText("TinyQuill", pasteText))
+        val transientClip = ClipData.newPlainText("TinyQuill", pasteText).apply {
+            description.extras = PersistableBundle().apply {
+                val key = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    ClipDescription.EXTRA_IS_SENSITIVE
+                } else {
+                    ClipboardPrivacyPolicy.EXTRA_IS_SENSITIVE_KEY
+                }
+                putBoolean(key, true)
+            }
+        }
+        clipboard?.setPrimaryClip(transientClip)
         delay(CLIPBOARD_SETTLE_DELAY_MS)
         runCatching { target.refresh() }
         val pasteOk = runCatching {
             target.performAction(AccessibilityNodeInfo.ACTION_PASTE)
         }.getOrDefault(false)
 
-        if (pasteOk && settings.restoreClipboard && previousClip != null) {
-            mainHandler.postDelayed(
-                {
-                    runCatching { clipboard?.setPrimaryClip(previousClip) }
-                },
-                CLIPBOARD_RESTORE_DELAY_MS,
-            )
+        if (pasteOk) {
+            when (
+                ClipboardPrivacyPolicy.decidePostPasteAction(
+                    restoreClipboard = settings.restoreClipboard,
+                    hadPreviousClip = previousClip != null,
+                )
+            ) {
+                PostPasteClipboardAction.RESTORE_PREVIOUS -> {
+                    mainHandler.postDelayed(
+                        {
+                            runCatching { clipboard?.setPrimaryClip(previousClip!!) }
+                        },
+                        CLIPBOARD_RESTORE_DELAY_MS,
+                    )
+                }
+                PostPasteClipboardAction.CLEAR_EMPTY -> {
+                    mainHandler.postDelayed(
+                        {
+                            runCatching { clipboard?.clearPrimaryClip() }
+                        },
+                        CLIPBOARD_RESTORE_DELAY_MS,
+                    )
+                }
+                PostPasteClipboardAction.KEEP_PASTED -> Unit
+            }
         }
         return pasteOk
     }

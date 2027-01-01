@@ -2,6 +2,7 @@ package com.sudravirodhin.tinyquill.ui
 
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.provider.Settings
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -63,6 +64,7 @@ fun SettingsScreen(
     val settings by settingsStore.settings.collectAsState()
     val modelState by modelManager.state.collectAsState()
     val isModelLoaded by dictationController.isModelLoaded.collectAsState()
+    val context = LocalContext.current
 
     var showExcludedAppsDialog by remember { mutableStateOf(false) }
 
@@ -143,6 +145,45 @@ fun SettingsScreen(
             }
         }
 
+        // System Voice Input
+        ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = "System Voice Input",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    text = "Use TinyQuill Offline Speech with third-party keyboards (HeliBoard, FlorisBoard) and apps that invoke Android voice input.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                FilledTonalButton(
+                    onClick = {
+                        val candidates = listOf(
+                            Intent(Settings.ACTION_VOICE_INPUT_SETTINGS),
+                            Intent(Settings.ACTION_INPUT_METHOD_SETTINGS),
+                            Intent(Settings.ACTION_SETTINGS),
+                        )
+                        val launched = candidates.any { intent ->
+                            runCatching {
+                                context.startActivity(intent)
+                                true
+                            }.getOrDefault(false)
+                        }
+                        if (!launched) {
+                            onStatusMessage("Could not open Voice Input settings")
+                        }
+                    },
+                ) {
+                    Text("Open Voice Input Settings")
+                }
+            }
+        }
+
         // Text Formatting & Insertion
         ElevatedCard(modifier = Modifier.fillMaxWidth()) {
             Column(
@@ -182,7 +223,7 @@ fun SettingsScreen(
                 )
                 SettingsToggleRow(
                     title = "Restore clipboard after paste fallback",
-                    subtitle = "Restores previous clipboard content 300 ms after fallback paste",
+                    subtitle = "Marks browser clips sensitive, then restores previous clipboard (or clears if empty) after 500 ms",
                     checked = settings.restoreClipboard,
                     onCheckedChange = { v -> settingsStore.update { it.copy(restoreClipboard = v) } },
                 )

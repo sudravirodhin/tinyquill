@@ -208,3 +208,22 @@ object InsertionStrategy {
         return false
     }
 }
+
+enum class PostPasteClipboardAction {
+    RESTORE_PREVIOUS,
+    CLEAR_EMPTY,
+    KEEP_PASTED,
+}
+
+object ClipboardPrivacyPolicy {
+    const val EXTRA_IS_SENSITIVE_KEY = "android.content.extra.IS_SENSITIVE"
+
+    fun decidePostPasteAction(
+        restoreClipboard: Boolean,
+        hadPreviousClip: Boolean,
+    ): PostPasteClipboardAction = when {
+        !restoreClipboard -> PostPasteClipboardAction.KEEP_PASTED
+        hadPreviousClip -> PostPasteClipboardAction.RESTORE_PREVIOUS
+        else -> PostPasteClipboardAction.CLEAR_EMPTY
+    }
+}

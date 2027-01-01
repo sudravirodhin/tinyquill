@@ -12,6 +12,7 @@ import android.os.Looper
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.speech.SpeechRecognizer
 import android.widget.Toast
 import androidx.core.content.ContextCompat
 import com.sudravirodhin.tinyquill.R
@@ -42,6 +43,20 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+
+data class ExternalRecognitionCallbacks(
+    val onReady: () -> Unit,
+    val onChunk: (rms: Float, preview: String?) -> Unit,
+    val onFinalResult: (text: String) -> Unit,
+    val onError: (code: Int, message: String) -> Unit,
+)
+
+interface ExternalRecognitionHandle {
+    fun stop()
+    fun cancel()
+}
 
 data class InsertionOutcome(
     val inserted: Boolean,
@@ -63,6 +78,9 @@ class DictationController(
     private val mainHandler = Handler(Looper.getMainLooper())
     private val micRecorder = MicRecorder()
     private val earconPlayer = EarconPlayer()
+
+    @Volatile
+    private var activeExternalHandle: ExternalRecognitionHandle? = null
 
     private val _pillState = MutableStateFlow<PillState>(PillState.Hidden)
     val pillState: StateFlow<PillState> = _pillState.asStateFlow()
@@ -152,6 +170,10 @@ class DictationController(
         if (current is PillState.Listening || current is PillState.LoadingModel || current is PillState.Finalizing) {
             return
         }
+
+        // Release any external RecognitionService / speech-sheet capture cleanly first.
+        activeExternalHandle?.cancel()
+        activeExternalHandle = null
 
         autoFixDismissJob?.cancel()
         idleUnloadJob?.cancel()
@@ -338,6 +360,223 @@ class DictationController(
 
     fun playTestEarcon() {
         earconPlayer.playStart()
+    }
+
+    /**
+     * Starts an offline recognition session shared by RecognitionService and
+     * ACTION_RECOGNIZE_SPEECH. Shares the single loaded tinyasr engine, reloads
+     * dictionary.txt (including linked SAF file), applies trailing_ellipsis,
+     * and logs finalized results to history.jsonl.
+     */
+    fun startExternalRecognition(
+        callbacks: ExternalRecognitionCallbacks,
+    ): ExternalRecognitionHandle {
+        val noOpHandle = object : ExternalRecognitionHandle {
+            override fun stop() = Unit
+            override fun cancel() = Unit
+        }
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            callbacks.onError(
+                SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS,
+                "Microphone permission required",
+            )
+            return noOpHandle
+        }
+        if (!modelManager.areModelsReady()) {
+            callbacks.onError(
+                SpeechRecognizer.ERROR_CLIENT,
+                "Download speech models in TinyQuill first",
+            )
+            return noOpHandle
+        }
+
+        val current = _pillState.value
+        if (current is PillState.Listening || current is PillState.LoadingModel || current is PillState.Finalizing) {
+            callbacks.onError(
+                SpeechRecognizer.ERROR_RECOGNIZER_BUSY,
+                "TinyQuill is already listening",
+            )
+            return noOpHandle
+        }
+
+        activeExternalHandle?.cancel()
+
+        val externalMic = MicRecorder()
+        val done = AtomicBoolean(false)
+        val stopRequested = AtomicBoolean(false)
+        val cancelled = AtomicBoolean(false)
+        val sessionHandle = AtomicLong(0L)
+
+        val handle = object : ExternalRecognitionHandle {
+            override fun stop() {
+                if (!done.compareAndSet(false, true)) return
+                val self = this
+                stopRequested.set(true)
+                externalMic.stop()
+                scope.launch {
+                    val active = sessionHandle.getAndSet(0L)
+                    if (activeExternalHandle === self) {
+                        activeExternalHandle = null
+                    }
+                    if (active == 0L) {
+                        callbacks.onFinalResult("")
+                        return@launch
+                    }
+                    try {
+                        val result = nativeBridge.sessionFinish(active)
+                        scheduleIdleUnload()
+                        val cleanText = result.text.trim()
+                        if (cleanText.isNotEmpty()) {
+                            _lastTranscript.value = cleanText
+                            runCatching {
+                                nativeBridge.historyAppend(
+                                    historyPath = settingsStore.historyFile.absolutePath,
+                                    text = cleanText,
+                                    durationMs = result.durationMs,
+                                )
+                            }
+                        }
+                        callbacks.onFinalResult(cleanText)
+                    } catch (e: Throwable) {
+                        scheduleIdleUnload()
+                        callbacks.onError(
+                            SpeechRecognizer.ERROR_CLIENT,
+                            e.message ?: "Finalization failed",
+                        )
+                    }
+                }
+            }
+
+            override fun cancel() {
+                if (!done.compareAndSet(false, true)) return
+                val self = this
+                cancelled.set(true)
+                externalMic.stop()
+                scope.launch {
+                    val active = sessionHandle.getAndSet(0L)
+                    if (activeExternalHandle === self) {
+                        activeExternalHandle = null
+                    }
+                    if (active != 0L) {
+                        runCatching { nativeBridge.sessionCancel(active) }
+                    }
+                    scheduleIdleUnload()
+                }
+            }
+        }
+
+        activeExternalHandle = handle
+        idleUnloadJob?.cancel()
+
+        scope.launch {
+            try {
+                runCatching { settingsStore.syncFromLinkedSafIfNewer(force = false) }
+                val engine = ensureModelsLoadedLocked()
+                if (cancelled.get()) {
+                    scheduleIdleUnload()
+                    return@launch
+                }
+                val settings = settingsStore.settings.value
+                val dictText = settingsStore.readDictionaryText()
+                val session = nativeBridge.sessionStart(
+                    engineHandle = engine,
+                    dictText = dictText,
+                    hotwordScore = settings.hotwordScore,
+                    trailingEllipsis = settings.trailingEllipsis,
+                )
+                sessionHandle.set(session)
+
+                if (cancelled.get()) {
+                    val active = sessionHandle.getAndSet(0L)
+                    if (active != 0L) {
+                        runCatching { nativeBridge.sessionCancel(active) }
+                    }
+                    scheduleIdleUnload()
+                    return@launch
+                }
+                if (stopRequested.get()) {
+                    val active = sessionHandle.getAndSet(0L)
+                    if (active != 0L) {
+                        val result = nativeBridge.sessionFinish(active)
+                        scheduleIdleUnload()
+                        callbacks.onFinalResult(result.text.trim())
+                    }
+                    return@launch
+                }
+
+                callbacks.onReady()
+                externalMic.start(
+                    onPcmChunk = { pcm, len, rms ->
+                        if (done.get()) return@start
+                        val copy = pcm.copyOf(len)
+                        scope.launch {
+                            if (done.get()) return@launch
+                            val active = sessionHandle.get()
+                            if (active == 0L) return@launch
+                            try {
+                                val preview = nativeBridge.sessionPushPcm16(active, copy, copy.size)
+                                callbacks.onChunk(rms, preview)
+                            } catch (e: Throwable) {
+                                if (done.compareAndSet(false, true)) {
+                                    externalMic.stop()
+                                    val failedSession = sessionHandle.getAndSet(0L)
+                                    if (failedSession != 0L) {
+                                        runCatching { nativeBridge.sessionCancel(failedSession) }
+                                    }
+                                    if (activeExternalHandle === handle) {
+                                        activeExternalHandle = null
+                                    }
+                                    scheduleIdleUnload()
+                                    callbacks.onError(
+                                        SpeechRecognizer.ERROR_CLIENT,
+                                        e.message ?: "Transcription error",
+                                    )
+                                }
+                            }
+                        }
+                    },
+                    onError = { err ->
+                        scope.launch {
+                            if (done.compareAndSet(false, true)) {
+                                externalMic.stop()
+                                val failedSession = sessionHandle.getAndSet(0L)
+                                if (failedSession != 0L) {
+                                    runCatching { nativeBridge.sessionCancel(failedSession) }
+                                }
+                                if (activeExternalHandle === handle) {
+                                    activeExternalHandle = null
+                                }
+                                scheduleIdleUnload()
+                                callbacks.onError(
+                                    SpeechRecognizer.ERROR_AUDIO,
+                                    err.message ?: "Microphone capture failed",
+                                )
+                            }
+                        }
+                    },
+                )
+            } catch (e: Throwable) {
+                if (done.compareAndSet(false, true)) {
+                    externalMic.stop()
+                    val failedSession = sessionHandle.getAndSet(0L)
+                    if (failedSession != 0L) {
+                        runCatching { nativeBridge.sessionCancel(failedSession) }
+                    }
+                    if (activeExternalHandle === handle) {
+                        activeExternalHandle = null
+                    }
+                    scheduleIdleUnload()
+                    callbacks.onError(
+                        SpeechRecognizer.ERROR_CLIENT,
+                        e.message ?: "Failed to start recognition",
+                    )
+                }
+            }
+        }
+
+        return handle
     }
 
     suspend fun validateDictionary(dictText: String): DictionaryStatsDto =
