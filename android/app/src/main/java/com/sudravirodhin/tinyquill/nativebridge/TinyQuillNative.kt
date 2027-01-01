@@ -150,6 +150,15 @@ interface NativeBridge {
     fun sessionFinish(sessionHandle: Long): SessionFinishDto
     fun sessionCancel(sessionHandle: Long)
     fun validateDictionary(dictText: String): DictionaryStatsDto
+    fun teachEvaluate(
+        engineHandle: Long,
+        targetWord: String,
+        dictText: String,
+        hotwordScore: Float,
+        take1Pcm16: ShortArray?,
+        take2Pcm16: ShortArray?,
+        take3Pcm16: ShortArray?,
+    ): TeachEvaluateDto
     fun historyAppend(historyPath: String, text: String, durationMs: Long): HistoryEntryDto
     fun historyList(historyPath: String, limit: Int): List<HistoryEntryDto>
     fun scanSuggestions(historyPath: String, dictText: String): ScanSuggestionsDto
@@ -190,6 +199,27 @@ object DefaultNativeBridge : NativeBridge {
     override fun validateDictionary(dictText: String): DictionaryStatsDto {
         val raw = TinyQuillNative.nativeValidateDictionary(dictText)
         return TinyQuillJson.instance.decodeFromString(DictionaryStatsDto.serializer(), raw)
+    }
+
+    override fun teachEvaluate(
+        engineHandle: Long,
+        targetWord: String,
+        dictText: String,
+        hotwordScore: Float,
+        take1Pcm16: ShortArray?,
+        take2Pcm16: ShortArray?,
+        take3Pcm16: ShortArray?,
+    ): TeachEvaluateDto {
+        val raw = TinyQuillNative.nativeTeachEvaluate(
+            engineHandle = engineHandle,
+            targetWord = targetWord,
+            dictText = dictText,
+            hotwordScore = hotwordScore,
+            take1Pcm16 = take1Pcm16,
+            take2Pcm16 = take2Pcm16,
+            take3Pcm16 = take3Pcm16,
+        )
+        return TinyQuillJson.instance.decodeFromString(TeachEvaluateDto.serializer(), raw)
     }
 
     override fun historyAppend(historyPath: String, text: String, durationMs: Long): HistoryEntryDto {

@@ -13,18 +13,14 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ElevatedCard
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -36,7 +32,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import com.sudravirodhin.tinyquill.BuildConfig
 import com.sudravirodhin.tinyquill.engine.DictationController
 import com.sudravirodhin.tinyquill.models.ModelDownloadState
 import com.sudravirodhin.tinyquill.models.ModelManager
@@ -45,7 +40,6 @@ import com.sudravirodhin.tinyquill.settings.SettingsStore
 import com.sudravirodhin.tinyquill.text.TextFormatting
 import kotlinx.coroutines.launch
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun HomeScreen(
     modelManager: ModelManager,
@@ -67,107 +61,58 @@ fun HomeScreen(
     var scratchpadText by remember { mutableStateOf("") }
     var showRestrictedHint by remember { mutableStateOf(false) }
 
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = {
-                    Column {
-                        Text(
-                            text = "TinyQuill",
-                            style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        Text(
-                            text = "100% offline English dictation · v${BuildConfig.VERSION_NAME}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                },
-            )
-        },
-    ) { innerPadding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
-        ) {
-            ModelCard(
-                state = modelState,
-                isModelLoaded = isModelLoaded,
-                onDownload = { scope.launch { modelManager.downloadModels() } },
-                onClearCache = {
-                    dictationController.unloadModelsNow()
-                    modelManager.clearCache()
-                },
-                onUnloadRam = { dictationController.unloadModelsNow() },
-            )
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        ModelCard(
+            state = modelState,
+            isModelLoaded = isModelLoaded,
+            onDownload = { scope.launch { modelManager.downloadModels() } },
+            onClearCache = {
+                dictationController.unloadModelsNow()
+                modelManager.clearCache()
+            },
+            onUnloadRam = { dictationController.unloadModelsNow() },
+        )
 
-            PermissionChecklistCard(
-                permissions = permissions,
-                showRestrictedHint = showRestrictedHint,
-                onToggleRestrictedHint = { showRestrictedHint = !showRestrictedHint },
-                onRequestMic = onRequestMicPermission,
-                onOpenOverlay = onOpenOverlaySettings,
-                onOpenAccessibility = onOpenAccessibilitySettings,
-                onOpenAppDetails = onOpenAppDetails,
-                onRequestBattery = onRequestBatteryExemption,
-            )
+        PermissionChecklistCard(
+            permissions = permissions,
+            showRestrictedHint = showRestrictedHint,
+            onToggleRestrictedHint = { showRestrictedHint = !showRestrictedHint },
+            onRequestMic = onRequestMicPermission,
+            onOpenOverlay = onOpenOverlaySettings,
+            onOpenAccessibility = onOpenAccessibilitySettings,
+            onOpenAppDetails = onOpenAppDetails,
+            onRequestBattery = onRequestBatteryExemption,
+        )
 
-            TestScratchpadCard(
-                text = scratchpadText,
-                onTextChange = { scratchpadText = it },
-                pillState = pillState,
-                canDictate = permissions.hasMic && modelState is ModelDownloadState.Ready,
-                onToggleDictation = {
-                    dictationController.toggleDictation { dictated ->
-                        val spliced = TextFormatting.spliceAtCursor(
-                            existingText = scratchpadText,
-                            selStart = scratchpadText.length,
-                            selEnd = scratchpadText.length,
-                            dictatedText = dictated,
-                            autoLeadingSpace = settings.autoLeadingSpace,
-                            trailingSpace = settings.trailingSpace,
-                        )
-                        scratchpadText = spliced.newText
-                    }
-                },
-                onCancelDictation = { dictationController.cancelDictation() },
-                onClear = { scratchpadText = "" },
-            )
+        TestScratchpadCard(
+            text = scratchpadText,
+            onTextChange = { scratchpadText = it },
+            pillState = pillState,
+            canDictate = permissions.hasMic && modelState is ModelDownloadState.Ready,
+            onToggleDictation = {
+                dictationController.toggleDictation { dictated ->
+                    val spliced = TextFormatting.spliceAtCursor(
+                        existingText = scratchpadText,
+                        selStart = scratchpadText.length,
+                        selEnd = scratchpadText.length,
+                        dictatedText = dictated,
+                        autoLeadingSpace = settings.autoLeadingSpace,
+                        trailingSpace = settings.trailingSpace,
+                    )
+                    scratchpadText = spliced.newText
+                }
+            },
+            onCancelDictation = { dictationController.cancelDictation() },
+            onClear = { scratchpadText = "" },
+        )
 
-            QuickSettingsCard(
-                alwaysShowEdgeTab = settings.alwaysShowEdgeTab,
-                holdToTalk = settings.holdToTalk,
-                autoLeadingSpace = settings.autoLeadingSpace,
-                trailingSpace = settings.trailingSpace,
-                restoreClipboard = settings.restoreClipboard,
-                hapticsEnabled = settings.hapticsEnabled,
-                onAlwaysShowEdgeTab = { enabled ->
-                    settingsStore.update { it.copy(alwaysShowEdgeTab = enabled) }
-                },
-                onHoldToTalk = { enabled ->
-                    settingsStore.update { it.copy(holdToTalk = enabled) }
-                },
-                onAutoLeadingSpace = { enabled ->
-                    settingsStore.update { it.copy(autoLeadingSpace = enabled) }
-                },
-                onTrailingSpace = { enabled ->
-                    settingsStore.update { it.copy(trailingSpace = enabled) }
-                },
-                onRestoreClipboard = { enabled ->
-                    settingsStore.update { it.copy(restoreClipboard = enabled) }
-                },
-                onHapticsEnabled = { enabled ->
-                    settingsStore.update { it.copy(hapticsEnabled = enabled) }
-                },
-            )
-
-            Spacer(modifier = Modifier.height(16.dp))
-        }
+        Spacer(modifier = Modifier.height(16.dp))
     }
 }
 
@@ -282,7 +227,7 @@ private fun PermissionChecklistCard(
 
             PermissionRow(
                 title = "Display over other apps",
-                subtitle = "Shows the floating dictation pill over editable fields",
+                subtitle = "Shows the floating dictation button over editable fields",
                 granted = permissions.hasOverlay,
                 actionLabel = "Enable",
                 onAction = onOpenOverlay,
@@ -291,7 +236,7 @@ private fun PermissionChecklistCard(
 
             PermissionRow(
                 title = "Accessibility Service",
-                subtitle = "Detects non-password text fields and inserts dictated text",
+                subtitle = "Detects non-password text fields, lifts above keyboard, and inserts text",
                 granted = permissions.hasAccessibility,
                 actionLabel = "Settings",
                 onAction = onOpenAccessibility,
@@ -322,7 +267,7 @@ private fun PermissionChecklistCard(
 
             PermissionRow(
                 title = "Battery Unrestricted (recommended)",
-                subtitle = "Prevents Android from killing the pill mid-dictation",
+                subtitle = "Prevents Android from killing the overlay mid-dictation",
                 granted = permissions.hasBatteryExemption,
                 actionLabel = "Allow",
                 onAction = onRequestBattery,
@@ -430,98 +375,5 @@ private fun TestScratchpadCard(
                 }
             }
         }
-    }
-}
-
-@Composable
-private fun QuickSettingsCard(
-    alwaysShowEdgeTab: Boolean,
-    holdToTalk: Boolean,
-    autoLeadingSpace: Boolean,
-    trailingSpace: Boolean,
-    restoreClipboard: Boolean,
-    hapticsEnabled: Boolean,
-    onAlwaysShowEdgeTab: (Boolean) -> Unit,
-    onHoldToTalk: (Boolean) -> Unit,
-    onAutoLeadingSpace: (Boolean) -> Unit,
-    onTrailingSpace: (Boolean) -> Unit,
-    onRestoreClipboard: (Boolean) -> Unit,
-    onHapticsEnabled: (Boolean) -> Unit,
-) {
-    ElevatedCard(modifier = Modifier.fillMaxWidth()) {
-        Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Text(
-                text = "Quick Settings",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold,
-            )
-            ToggleRow(
-                title = "Always-visible edge tab",
-                subtitle = "Keep a collapsed tab on screen even outside text fields",
-                checked = alwaysShowEdgeTab,
-                onCheckedChange = onAlwaysShowEdgeTab,
-            )
-            ToggleRow(
-                title = "Hold-to-talk gesture",
-                subtitle = "Press and hold pill to dictate instead of tap-to-start/stop",
-                checked = holdToTalk,
-                onCheckedChange = onHoldToTalk,
-            )
-            ToggleRow(
-                title = "Auto leading space",
-                subtitle = "Insert a space automatically after existing words",
-                checked = autoLeadingSpace,
-                onCheckedChange = onAutoLeadingSpace,
-            )
-            ToggleRow(
-                title = "Trailing space",
-                subtitle = "Append a space after each dictated phrase",
-                checked = trailingSpace,
-                onCheckedChange = onTrailingSpace,
-            )
-            ToggleRow(
-                title = "Restore clipboard after paste fallback",
-                subtitle = "Restores previous clipboard content 300 ms after fallback paste",
-                checked = restoreClipboard,
-                onCheckedChange = onRestoreClipboard,
-            )
-            ToggleRow(
-                title = "Haptic feedback",
-                subtitle = "Subtle vibration tick when starting and inserting",
-                checked = hapticsEnabled,
-                onCheckedChange = onHapticsEnabled,
-            )
-        }
-    }
-}
-
-@Composable
-private fun ToggleRow(
-    title: String,
-    subtitle: String,
-    checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit,
-) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
-    ) {
-        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.bodyMedium,
-                fontWeight = FontWeight.Medium,
-            )
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-        Switch(checked = checked, onCheckedChange = onCheckedChange)
     }
 }

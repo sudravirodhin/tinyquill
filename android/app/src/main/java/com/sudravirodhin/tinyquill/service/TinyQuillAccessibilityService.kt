@@ -3,11 +3,14 @@ package com.sudravirodhin.tinyquill.service
 import android.accessibilityservice.AccessibilityService
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.res.Configuration
+import android.graphics.Rect
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import android.widget.Toast
 import com.sudravirodhin.tinyquill.R
 import com.sudravirodhin.tinyquill.TinyQuillApplication
@@ -29,20 +32,32 @@ class TinyQuillAccessibilityService : AccessibilityService() {
     private var overlay: FloatingPillOverlay? = null
     private var lastEditableNode: AccessibilityNodeInfo? = null
     private var currentPackageName: String? = null
+    private var currentFieldKey: String? = null
+    private var dismissedFieldKey: String? = null
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         activeInstance = this
 
         val app = application as TinyQuillApplication
+        val initialSettings = app.settingsStore.settings.value
         val pillOverlay = FloatingPillOverlay(
             context = this,
+            initialDockSide = initialSettings.dockSide,
+            initialSavedY = initialSettings.overlaySavedY,
             onTapStartOrStop = { app.dictationController.toggleDictation() },
             onHoldStart = { app.dictationController.startDictation() },
             onHoldStop = { app.dictationController.stopDictation() },
             onCancel = { app.dictationController.cancelDictation() },
             onUndoAutoFix = { app.dictationController.undoAutoFix() },
             onIgnoreAutoFix = { app.dictationController.ignoreAutoFix() },
+            onDismissForCurrentField = {
+                dismissedFieldKey = currentFieldKey ?: NON_FIELD_DISMISS_KEY
+                app.dictationController.dismissForCurrentField()
+            },
+            onPositionChanged = { side, savedY ->
+                app.settingsStore.updateOverlayPosition(side, savedY)
+            },
             isHoldToTalkEnabled = { app.settingsStore.settings.value.holdToTalk },
         )
         overlay = pillOverlay
@@ -53,39 +68,68 @@ class TinyQuillAccessibilityService : AccessibilityService() {
             }
         }
 
-        // Sync initial resting state (e.g. if alwaysShowEdgeTab is enabled)
+        uiScope.launch {
+            app.settingsStore.settings.collect { settings ->
+                pillOverlay.updateSavedPosition(settings.dockSide, settings.overlaySavedY)
+            }
+        }
+
+        // Sync initial resting state and IME bounds
         app.dictationController.updateFocusState(
             hasEditableFocus = false,
             isSensitiveField = false,
+            dismissedForCurrentField = false,
         )
+        refreshImeBounds()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        overlay?.onConfigurationChanged()
+        refreshImeBounds()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
         val pkg = event.packageName?.toString()
-        if (!pkg.isNullOrBlank()) {
+        val appSwitched = !pkg.isNullOrBlank() && pkg != currentPackageName && pkg != packageName
+        if (!pkg.isNullOrBlank() && pkg != packageName) {
             currentPackageName = pkg
+        }
+        if (appSwitched) {
+            dismissedFieldKey = null
         }
 
         val app = application as TinyQuillApplication
         val excluded = app.settingsStore.settings.value.excludedPackages
 
         when (event.eventType) {
+            AccessibilityEvent.TYPE_WINDOWS_CHANGED -> {
+                refreshImeBounds()
+                val focused = findFocusedInputNode()
+                if (focused != null) {
+                    evaluateFocusedNode(focused, excluded)
+                }
+            }
             AccessibilityEvent.TYPE_VIEW_FOCUSED,
             AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED,
             -> {
-                val source = event.source ?: findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                refreshImeBounds()
+                val source = event.source ?: findFocusedInputNode()
                 evaluateFocusedNode(source, excluded)
             }
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
+                refreshImeBounds()
                 if (pkg != null && pkg in excluded) {
                     clearLastEditableNode()
+                    currentFieldKey = null
                     app.dictationController.updateFocusState(
                         hasEditableFocus = false,
                         isSensitiveField = true,
+                        dismissedForCurrentField = false,
                     )
                 } else {
-                    val focused = findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                    val focused = findFocusedInputNode()
                     evaluateFocusedNode(focused, excluded)
                 }
             }
@@ -105,6 +149,27 @@ class TinyQuillAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
+    private fun refreshImeBounds() {
+        val currentOverlay = overlay ?: return
+        val imeTop = findImeTopPx()
+        currentOverlay.updateImeBounds(imeTop)
+    }
+
+    private fun findImeTopPx(): Int? {
+        val windowList = runCatching { windows }.getOrNull() ?: return null
+        val rect = Rect()
+        var bestTop: Int? = null
+        for (win in windowList) {
+            if (win.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
+                win.getBoundsInScreen(rect)
+                if (rect.height() > 0 && rect.top > 0) {
+                    bestTop = if (bestTop == null) rect.top else minOf(bestTop, rect.top)
+                }
+            }
+        }
+        return bestTop
+    }
+
     private fun evaluateFocusedNode(
         node: AccessibilityNodeInfo?,
         excludedPackages: Set<String>,
@@ -115,9 +180,12 @@ class TinyQuillAccessibilityService : AccessibilityService() {
         if (node == null || !node.isEditable) {
             val excludedApp = !pkg.isNullOrBlank() && pkg in excludedPackages
             clearLastEditableNode()
+            currentFieldKey = null
+            val dismissed = dismissedFieldKey == NON_FIELD_DISMISS_KEY
             app.dictationController.updateFocusState(
                 hasEditableFocus = false,
                 isSensitiveField = excludedApp,
+                dismissedForCurrentField = dismissed,
             )
             return
         }
@@ -132,17 +200,34 @@ class TinyQuillAccessibilityService : AccessibilityService() {
 
         if (sensitive) {
             clearLastEditableNode()
+            currentFieldKey = null
             app.dictationController.updateFocusState(
                 hasEditableFocus = false,
                 isSensitiveField = true,
+                dismissedForCurrentField = false,
             )
         } else {
+            val fieldKey = buildFieldKey(node, pkg)
+            if (fieldKey != currentFieldKey && dismissedFieldKey != null && dismissedFieldKey != fieldKey) {
+                // Focused a different text field: automatically re-show the overlay.
+                dismissedFieldKey = null
+            }
+            currentFieldKey = fieldKey
             replaceLastEditableNode(node)
+            val dismissed = dismissedFieldKey == fieldKey
             app.dictationController.updateFocusState(
                 hasEditableFocus = true,
                 isSensitiveField = false,
+                dismissedForCurrentField = dismissed,
             )
         }
+    }
+
+    private fun buildFieldKey(node: AccessibilityNodeInfo, pkg: String?): String {
+        val resName = node.viewIdResourceName.orEmpty()
+        val cls = node.className?.toString().orEmpty()
+        val hint = node.hintText?.toString().orEmpty()
+        return "${pkg.orEmpty()}|${node.windowId}|$resName|$cls|$hint"
     }
 
     /**
@@ -171,27 +256,33 @@ class TinyQuillAccessibilityService : AccessibilityService() {
             trailingSpace = settings.trailingSpace,
         )
 
-        // Path 1: ACTION_SET_TEXT (cursor-aware splice, zero clipboard touch)
-        val setTextArgs = Bundle().apply {
-            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, splice.newText)
-        }
-        val setOk = runCatching {
-            target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, setTextArgs)
-        }.getOrDefault(false)
+        val className = target.className?.toString().orEmpty()
+        val preferPasteForWebView = className.contains("WebView", ignoreCase = true) &&
+            existingText.isNotEmpty()
 
-        if (setOk) {
-            val selArgs = Bundle().apply {
-                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, splice.newCursorPos)
-                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, splice.newCursorPos)
+        // Path 1: ACTION_SET_TEXT (cursor-aware splice, zero clipboard touch)
+        if (!preferPasteForWebView) {
+            val setTextArgs = Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, splice.newText)
             }
-            runCatching {
-                target.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selArgs)
+            val setOk = runCatching {
+                target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, setTextArgs)
+            }.getOrDefault(false)
+
+            if (setOk) {
+                val selArgs = Bundle().apply {
+                    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, splice.newCursorPos)
+                    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, splice.newCursorPos)
+                }
+                runCatching {
+                    target.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selArgs)
+                }
+                return InsertionOutcome(
+                    inserted = true,
+                    previousText = existingText,
+                    insertedText = splice.insertedText,
+                )
             }
-            return InsertionOutcome(
-                inserted = true,
-                previousText = existingText,
-                insertedText = splice.insertedText,
-            )
         }
 
         // Path 2: Clipboard + ACTION_PASTE + 300 ms restore fallback
@@ -244,8 +335,15 @@ class TinyQuillAccessibilityService : AccessibilityService() {
         }.getOrDefault(false)
     }
 
+    private fun findFocusedInputNode(): AccessibilityNodeInfo? {
+        val direct = runCatching { findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }.getOrNull()
+        if (direct != null) return direct
+        // WebView / Chromium / Discord sometimes only expose input focus via rootInActiveWindow
+        return runCatching { rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }.getOrNull()
+    }
+
     private fun resolveEditableTarget(): AccessibilityNodeInfo? {
-        val live = findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        val live = findFocusedInputNode()
         if (live != null && live.isEditable) {
             replaceLastEditableNode(live)
             return live
@@ -296,6 +394,7 @@ class TinyQuillAccessibilityService : AccessibilityService() {
 
     companion object {
         private const val CLIPBOARD_RESTORE_DELAY_MS = 300L
+        private const val NON_FIELD_DISMISS_KEY = "__non_field_edge_tab__"
 
         @Volatile
         var activeInstance: TinyQuillAccessibilityService? = null

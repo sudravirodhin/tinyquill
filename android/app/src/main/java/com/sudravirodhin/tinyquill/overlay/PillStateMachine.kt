@@ -30,8 +30,10 @@ object PillStateMachine {
         hasEditableFocus: Boolean,
         isSensitiveField: Boolean,
         alwaysShowEdgeTab: Boolean,
+        dismissedForCurrentField: Boolean = false,
     ): PillState = when {
         isSensitiveField -> PillState.Hidden
+        dismissedForCurrentField -> PillState.Hidden
         hasEditableFocus -> PillState.Idle
         alwaysShowEdgeTab -> PillState.EdgeTab
         else -> PillState.Hidden
@@ -42,6 +44,7 @@ object PillStateMachine {
         hasEditableFocus: Boolean,
         isSensitiveField: Boolean,
         alwaysShowEdgeTab: Boolean,
+        dismissedForCurrentField: Boolean = false,
     ): PillState {
         if (isSensitiveField) {
             return PillState.Hidden
@@ -52,7 +55,12 @@ object PillStateMachine {
             is PillState.Finalizing,
             -> current // Don't drop an active recording when focus transiently shifts
             is PillState.AutoFixChip -> current
-            else -> restingState(hasEditableFocus, isSensitiveField = false, alwaysShowEdgeTab)
+            else -> restingState(
+                hasEditableFocus = hasEditableFocus,
+                isSensitiveField = false,
+                alwaysShowEdgeTab = alwaysShowEdgeTab,
+                dismissedForCurrentField = dismissedForCurrentField,
+            )
         }
     }
 
@@ -81,6 +89,7 @@ object PillStateMachine {
         hasEditableFocus: Boolean,
         isSensitiveField: Boolean,
         alwaysShowEdgeTab: Boolean,
+        dismissedForCurrentField: Boolean = false,
     ): PillState {
         val firstFix = autoFixes.firstOrNull()
         return if (firstFix != null && !isSensitiveField) {
@@ -90,7 +99,12 @@ object PillStateMachine {
                 insertedText = insertedText,
             )
         } else {
-            restingState(hasEditableFocus, isSensitiveField, alwaysShowEdgeTab)
+            restingState(
+                hasEditableFocus = hasEditableFocus,
+                isSensitiveField = isSensitiveField,
+                alwaysShowEdgeTab = alwaysShowEdgeTab,
+                dismissedForCurrentField = dismissedForCurrentField,
+            )
         }
     }
 
@@ -98,5 +112,11 @@ object PillStateMachine {
         hasEditableFocus: Boolean,
         isSensitiveField: Boolean,
         alwaysShowEdgeTab: Boolean,
-    ): PillState = restingState(hasEditableFocus, isSensitiveField, alwaysShowEdgeTab)
+        dismissedForCurrentField: Boolean = false,
+    ): PillState = restingState(
+        hasEditableFocus = hasEditableFocus,
+        isSensitiveField = isSensitiveField,
+        alwaysShowEdgeTab = alwaysShowEdgeTab,
+        dismissedForCurrentField = dismissedForCurrentField,
+    )
 }

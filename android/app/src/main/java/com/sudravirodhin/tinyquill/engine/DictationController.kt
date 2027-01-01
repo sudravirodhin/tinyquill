@@ -15,10 +15,15 @@ import android.os.VibratorManager
 import android.widget.Toast
 import androidx.core.content.ContextCompat
 import com.sudravirodhin.tinyquill.R
+import com.sudravirodhin.tinyquill.audio.EarconPlayer
 import com.sudravirodhin.tinyquill.audio.MicRecorder
 import com.sudravirodhin.tinyquill.models.ModelManager
 import com.sudravirodhin.tinyquill.nativebridge.DefaultNativeBridge
+import com.sudravirodhin.tinyquill.nativebridge.DictionaryStatsDto
+import com.sudravirodhin.tinyquill.nativebridge.HistoryEntryDto
 import com.sudravirodhin.tinyquill.nativebridge.NativeBridge
+import com.sudravirodhin.tinyquill.nativebridge.ScanSuggestionsDto
+import com.sudravirodhin.tinyquill.nativebridge.TeachEvaluateDto
 import com.sudravirodhin.tinyquill.overlay.PillState
 import com.sudravirodhin.tinyquill.overlay.PillStateMachine
 import com.sudravirodhin.tinyquill.service.DictationForegroundService
@@ -34,6 +39,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.concurrent.Executors
 
 data class InsertionOutcome(
@@ -55,6 +61,7 @@ class DictationController(
     private val scope = CoroutineScope(SupervisorJob() + asrDispatcher)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val micRecorder = MicRecorder()
+    private val earconPlayer = EarconPlayer()
 
     private val _pillState = MutableStateFlow<PillState>(PillState.Hidden)
     val pillState: StateFlow<PillState> = _pillState.asStateFlow()
@@ -78,6 +85,9 @@ class DictationController(
     private var isSensitiveField: Boolean = false
 
     @Volatile
+    private var dismissedForCurrentField: Boolean = false
+
+    @Volatile
     private var scratchpadSink: ((String) -> Unit)? = null
 
     private var idleUnloadJob: Job? = null
@@ -92,22 +102,37 @@ class DictationController(
                         hasEditableFocus = hasEditableFocus,
                         isSensitiveField = isSensitiveField,
                         alwaysShowEdgeTab = settings.alwaysShowEdgeTab,
+                        dismissedForCurrentField = dismissedForCurrentField,
                     )
                 }
             }
         }
     }
 
-    fun updateFocusState(hasEditableFocus: Boolean, isSensitiveField: Boolean) {
+    fun updateFocusState(
+        hasEditableFocus: Boolean,
+        isSensitiveField: Boolean,
+        dismissedForCurrentField: Boolean = false,
+    ) {
         this.hasEditableFocus = hasEditableFocus
         this.isSensitiveField = isSensitiveField
+        this.dismissedForCurrentField = dismissedForCurrentField
         val settings = settingsStore.settings.value
         _pillState.value = PillStateMachine.onFocusChanged(
             current = _pillState.value,
             hasEditableFocus = hasEditableFocus,
             isSensitiveField = isSensitiveField,
             alwaysShowEdgeTab = settings.alwaysShowEdgeTab,
+            dismissedForCurrentField = dismissedForCurrentField,
         )
+    }
+
+    fun dismissForCurrentField() {
+        dismissedForCurrentField = true
+        val current = _pillState.value
+        if (current is PillState.Idle || current is PillState.EdgeTab) {
+            _pillState.value = PillState.Hidden
+        }
     }
 
     fun startDictation(scratchpadCallback: ((String) -> Unit)? = null) {
@@ -136,10 +161,15 @@ class DictationController(
             modelLoaded = engineHandle != 0L,
         )
         vibrateTick(durationMs = 18L)
+        if (settingsStore.settings.value.earconsEnabled) {
+            earconPlayer.playStart()
+        }
         DictationForegroundService.startWithTrampolineFallback(context)
 
         scope.launch {
             try {
+                // Reload linked SAF dictionary if Syncthing/Drive updated it since last session.
+                runCatching { settingsStore.syncFromLinkedSafIfNewer(force = false) }
                 val handle = ensureModelsLoadedLocked()
                 val settings = settingsStore.settings.value
                 val dictText = settingsStore.readDictionaryText()
@@ -219,6 +249,9 @@ class DictationController(
 
                     val outcome = deliverText(cleanText)
                     vibrateTick(durationMs = 24L)
+                    if (settingsStore.settings.value.earconsEnabled) {
+                        earconPlayer.playStop()
+                    }
 
                     val settings = settingsStore.settings.value
                     val nextState = PillStateMachine.onFinished(
@@ -228,6 +261,7 @@ class DictationController(
                         hasEditableFocus = hasEditableFocus,
                         isSensitiveField = isSensitiveField,
                         alwaysShowEdgeTab = settings.alwaysShowEdgeTab,
+                        dismissedForCurrentField = dismissedForCurrentField,
                     )
                     _pillState.value = nextState
 
@@ -299,6 +333,66 @@ class DictationController(
         if (_pillState.value is PillState.AutoFixChip) {
             resetToResting()
         }
+    }
+
+    fun playTestEarcon() {
+        earconPlayer.playStart()
+    }
+
+    suspend fun validateDictionary(dictText: String): DictionaryStatsDto =
+        withContext(asrDispatcher) {
+            nativeBridge.validateDictionary(dictText)
+        }
+
+    suspend fun listHistory(limit: Int = 500): List<HistoryEntryDto> =
+        withContext(asrDispatcher) {
+            val file = settingsStore.historyFile
+            if (!file.isFile) {
+                emptyList()
+            } else {
+                nativeBridge.historyList(file.absolutePath, limit)
+            }
+        }
+
+    suspend fun clearHistory() = withContext(asrDispatcher) {
+        val file = settingsStore.historyFile
+        if (file.isFile) {
+            file.writeText("", Charsets.UTF_8)
+        }
+    }
+
+    suspend fun scanSuggestions(dictText: String = settingsStore.readDictionaryText()): ScanSuggestionsDto =
+        withContext(asrDispatcher) {
+            val file = settingsStore.historyFile
+            if (!file.isFile) {
+                ScanSuggestionsDto()
+            } else {
+                nativeBridge.scanSuggestions(file.absolutePath, dictText)
+            }
+        }
+
+    suspend fun evaluateTeachTakes(
+        targetWord: String,
+        take1Pcm16: ShortArray?,
+        take2Pcm16: ShortArray?,
+        take3Pcm16: ShortArray?,
+    ): TeachEvaluateDto = withContext(asrDispatcher) {
+        require(modelManager.areModelsReady()) { "Download speech models first" }
+        idleUnloadJob?.cancel()
+        val handle = ensureModelsLoadedLocked()
+        val settings = settingsStore.settings.value
+        val dictText = settingsStore.readDictionaryText()
+        val result = nativeBridge.teachEvaluate(
+            engineHandle = handle,
+            targetWord = targetWord,
+            dictText = dictText,
+            hotwordScore = settings.hotwordScore,
+            take1Pcm16 = take1Pcm16,
+            take2Pcm16 = take2Pcm16,
+            take3Pcm16 = take3Pcm16,
+        )
+        scheduleIdleUnload()
+        result
     }
 
     fun unloadModelsNow() {
@@ -413,6 +507,7 @@ class DictationController(
             hasEditableFocus = hasEditableFocus,
             isSensitiveField = isSensitiveField,
             alwaysShowEdgeTab = settings.alwaysShowEdgeTab,
+            dismissedForCurrentField = dismissedForCurrentField,
         )
     }
 

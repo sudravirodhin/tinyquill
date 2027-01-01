@@ -87,4 +87,24 @@ class PillStateMachineTest {
         assertEquals("tiny quill", chip.autoFix.heard)
         assertEquals("TinyQuill", chip.autoFix.replacedWith)
     }
+
+    @Test
+    fun dismissedForCurrentFieldHidesUntilFocusChangesToNewField() {
+        val dismissed = PillStateMachine.restingState(
+            hasEditableFocus = true,
+            isSensitiveField = false,
+            alwaysShowEdgeTab = true,
+            dismissedForCurrentField = true,
+        )
+        assertEquals(PillState.Hidden, dismissed)
+
+        val reappeared = PillStateMachine.onFocusChanged(
+            current = PillState.Hidden,
+            hasEditableFocus = true,
+            isSensitiveField = false,
+            alwaysShowEdgeTab = false,
+            dismissedForCurrentField = false,
+        )
+        assertEquals(PillState.Idle, reappeared)
+    }
 }
