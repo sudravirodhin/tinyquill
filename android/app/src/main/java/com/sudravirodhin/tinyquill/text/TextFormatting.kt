@@ -148,3 +148,63 @@ object SensitiveFieldDetector {
         return false
     }
 }
+
+object InsertionStrategy {
+    private val BROWSER_PACKAGES = setOf(
+        "com.android.chrome",
+        "com.chrome.beta",
+        "com.chrome.dev",
+        "com.chrome.canary",
+        "org.chromium.webview_shell",
+        "com.brave.browser",
+        "com.microsoft.emmx",
+        "org.mozilla.firefox",
+        "org.mozilla.firefox_beta",
+        "com.sec.android.app.sbrowser",
+        "com.opera.browser",
+        "com.vivaldi.browser",
+        "com.duckduckgo.mobile.android",
+        "com.kiwibrowser.browser",
+    )
+
+    private val BROWSER_NATIVE_BAR_IDS = setOf(
+        "url_bar",
+        "search_box_text",
+        "find_query",
+        "toolbar_edit_url",
+        "mozac_browser_toolbar_edit_url_view",
+    )
+
+    fun isBrowserPackage(packageName: String?): Boolean {
+        val pkg = packageName?.lowercase() ?: return false
+        return pkg in BROWSER_PACKAGES
+    }
+
+    /**
+     * Returns true when clipboard + ACTION_PASTE should be tried before ACTION_SET_TEXT.
+     * Web DOM inputs and contenteditable editors (React/Lexical/ProseMirror) inside browsers
+     * and WebViews require real paste events, whereas native browser address bars and native
+     * Android EditTexts work cleanly with zero-clipboard ACTION_SET_TEXT.
+     */
+    fun shouldPreferPaste(
+        packageName: String?,
+        className: String?,
+        viewIdResourceName: String?,
+    ): Boolean {
+        val resId = viewIdResourceName?.lowercase()
+        if (!resId.isNullOrBlank()) {
+            val isNativeBar = BROWSER_NATIVE_BAR_IDS.any { bar ->
+                resId == bar || resId.endsWith(":id/$bar")
+            }
+            if (isNativeBar) return false
+        }
+
+        if (isBrowserPackage(packageName)) return true
+
+        val cls = className.orEmpty()
+        if (cls.contains("WebView", ignoreCase = true)) return true
+        if (cls == "android.view.View" && resId.isNullOrBlank()) return true
+
+        return false
+    }
+}

@@ -31,6 +31,7 @@ import com.sudravirodhin.tinyquill.service.TinyQuillAccessibilityService
 import com.sudravirodhin.tinyquill.settings.SettingsStore
 import com.sudravirodhin.tinyquill.text.TextFormatting
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
@@ -450,7 +451,7 @@ class DictationController(
         }
     }
 
-    private fun deliverText(cleanText: String): InsertionOutcome {
+    private suspend fun deliverText(cleanText: String): InsertionOutcome {
         val sink = scratchpadSink
         if (sink != null) {
             mainHandler.post { sink(cleanText) }
@@ -460,7 +461,9 @@ class DictationController(
         val service = TinyQuillAccessibilityService.activeInstance
         if (service != null) {
             val settings = settingsStore.settings.value
-            return service.injectText(cleanText, settings)
+            return withContext(Dispatchers.Main.immediate) {
+                service.injectText(cleanText, settings)
+            }
         }
 
         copyToClipboardAndToast(cleanText)
