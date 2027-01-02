@@ -82,3 +82,10 @@ cargo build --release
 ## License
 
 Licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for third-party attributions.
+
+---
+
+## Development Methodology & AI Disclosure
+
+> **Disclosure — AI-Assisted Development:**  
+> AI / LLMs were used in the development of this tool. I'm a developer by trade and worked on this with an LLM in my free time alongside testing and polish. Included here for transparency — the full desktop and Android source, build workflows, and tests are open to inspect.
