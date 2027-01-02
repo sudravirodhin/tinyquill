@@ -11,7 +11,8 @@
 
 ## Architecture & Invariants
 
-- **OS-agnostic core:** `src/config.rs`, `src/dictionary.rs`, `src/history.rs`, `src/models.rs`, and `src/asr.rs` must stay platform-independent for future macOS/Linux ports.
+- **OS-agnostic core (`crates/core/`):** Pure-Rust `tinyquill-core` workspace crate (`asr.rs`, `config_types.rs`, `dictionary.rs`, `history.rs`, `resampler.rs`, `teach.rs`) with zero OS/`cpal`/`tract-onnx`/`ureq`/`dirs` imports. Desktop `src/` keeps thin platform wrappers and `src/errors.rs` (`MicErrorInfo`).
+- **Android STT-only app (`android/`):** Standalone `android/native/` JNI crate (`[workspace]` opt-out so `panic = "abort"` never conflicts with desktop `cargo test`, 16 KB ELF aligned `arm64-v8a` `.so`) + Kotlin/Jetpack Compose app (`com.sudravirodhin.tinyquill`, `minSdk 28`, `compileSdk 36`, `targetSdk 35`). Releases publish independently on `android-v*` tags via `.github/workflows/android-release.yml` (keeping desktop `v*` as `Latest`).
 - **English model pack:** MUST remain `en-ru-uk.tzf.gz` (`tinyasr` only treats English as primary in `en-ru-uk`, not `en-es-it-pt`).
 - **Audio & meeting capture (`src/audio/mic.rs`, `src/audio/loopback.rs`, `src/meeting.rs`):** WASAPI `cpal::Stream` is `!Send` on Windows; keep it owned on its dedicated thread with multi-subscriber fan-out (`SubscriberId`) so dictation and Meeting Mode share the mic concurrently. `src/audio/loopback.rs` captures per-app WASAPI Process Loopback (or `All System Audio` fallback) on an MTA COM thread with wall-clock silence padding; `src/meeting.rs` runs dual `tinyasr::Session` streams into chronological Markdown.
 - **Startup & config (`src/startup.rs`, `src/config.rs`):** `src/startup.rs` manages `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\TinyQuill` (no admin). `ConfigManager` hot-reloads `config.toml` live without resetting hotkey state on unrelated edits.
@@ -22,8 +23,9 @@
 ## Commands
 
 ```powershell
-cargo test
+cargo test --workspace
 cargo build --release
+cargo test --manifest-path android/native/Cargo.toml
 .\target\release\tinyquill.exe --smoke-check
 .\target\release\tinyquill.exe --list-audio-apps
 .\target\release\tinyquill.exe --scan-suggestions

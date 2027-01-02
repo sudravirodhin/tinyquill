@@ -40,7 +40,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Linux audio dependencies
         if: matrix.os == 'ubuntu-latest'
@@ -55,7 +55,7 @@ jobs:
       - name: Run unit tests (zero warnings)
         env:
           RUSTFLAGS: "-D warnings"
-        run: cargo test
+        run: cargo test --workspace
 
       - name: Build release binary (zero warnings)
         env:
@@ -92,7 +92,7 @@ jobs:
           "ARCHIVE=$zip" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Upload build artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: tinyquill-${{ matrix.target_label }}
           path: ${{ env.ARCHIVE }}
@@ -104,10 +104,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Download packaged artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: dist
 

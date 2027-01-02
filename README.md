@@ -1,6 +1,6 @@
 # TinyQuill
 
-A free, no-frills, native Rust, 100% offline dictation and meeting-transcription tool with speaker diarization powered by [tinyasr](https://github.com/dkaraush/tinyasr) — Windows system-tray app plus experimental macOS & Linux CLI/IPC support. Zero subscriptions, zero Electron/WebView, zero cloud telemetry, and open source for inspection.
+A free, no-frills, native Rust, 100% offline dictation and meeting-transcription tool with speaker diarization powered by [tinyasr](https://github.com/dkaraush/tinyasr) — Windows system-tray app, Android public beta (`arm64-v8a`), plus experimental macOS & Linux CLI/IPC support. Zero subscriptions, zero Electron/WebView, zero cloud telemetry, and open source for inspection.
 
 ## Quick Start (Download & Run)
 
@@ -12,6 +12,15 @@ A free, no-frills, native Rust, 100% offline dictation and meeting-transcription
 
 ### macOS (Apple Silicon) & Linux (Experimental CLI / IPC Daemon)
 - Download the matching `.tar.gz` from [GitHub Releases](https://github.com/sudravirodhin/tinyquill/releases/latest) and follow [EXPERIMENTAL.md](EXPERIMENTAL.md) (on macOS, run `xattr -d com.apple.quarantine ./tinyquill` for the unsigned build and grant Microphone + optional Accessibility permissions).
+
+### Android (Public Beta — `arm64-v8a`, English STT-Only)
+- Android releases ship independently on `android-v*` tags (keeping desktop `v*` releases as **Latest**): [TinyQuill Android Releases](https://github.com/sudravirodhin/tinyquill/releases?q=android-v).
+- **What's included:** 100% offline English STT (~35 MB SHA-256 verified first-launch download), Wispr-style `56×56dp` floating square overlay + thumb-anchored recording pill with live IME lift & drag-to-bottom `✕` dismiss, browser/`contenteditable` paste support with `EXTRA_IS_SENSITIVE` clipboard privacy + 500 ms restore/clear, `dictionary.txt` + linked SAF file sync (Syncthing/Drive), 3-take **Teach Word**, **History**, and `RecognitionService` / `ACTION_RECOGNIZE_SPEECH`.
+- **Sideload Quick Start (Android 9+, `arm64-v8a`, 16 KB aligned):**
+  1. Download the signed `tinyquill-android-v*-arm64-v8a.apk`, tap to install, download models (~35 MB), and grant **Microphone**, **Display over other apps**, and **Battery → Unrestricted**.
+  2. **Android 13+ Restricted Settings:** Tap **Accessibility** once, then open **Settings → Apps → TinyQuill → ⋮ → Allow restricted settings**, and return to **Settings → Accessibility → TinyQuill Dictation → ON**.
+  3. **Android 16/17 Advanced Protection:** If Accessibility shows *"Restricted by Advanced Protection"*, turn off **Advanced Protection** under **Settings → Security & privacy → Advanced Protection** to allow sideloaded `AccessibilityService` access.
+  4. **Obtainium:** Add `https://github.com/sudravirodhin/tinyquill` with tag filter regex `^android-v` and **Include prereleases** enabled.
 
 ## Features
 
