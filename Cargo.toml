@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "crates/core"]
+default-members = ["."]
+
 [package]
 name = "tinyquill"
 version = "0.2.0"
@@ -10,6 +14,7 @@ description = "Free, no-frills, 100% offline native Rust dictation and meeting-t
 keywords = ["dictation", "speech-to-text", "asr", "offline", "tinyasr"]
 
 [dependencies]
+tinyquill-core = { path = "crates/core" }
 tinyasr = { git = "https://github.com/dkaraush/tinyasr.git", rev = "c2e03f26442ab2e4b9e14c3919a85eede2f86d84" }
 cpal = "0.18"
 flate2 = "1"

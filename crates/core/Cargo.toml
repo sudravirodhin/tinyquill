@@ -1,0 +1,14 @@
+[package]
+name = "tinyquill-core"
+version = "0.2.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/sudravirodhin/tinyquill"
+homepage = "https://github.com/sudravirodhin/tinyquill"
+description = "OS-agnostic pure-Rust STT core for TinyQuill (TinyASR streaming, dictionary, resampler, history, and pronunciation training)."
+
+[dependencies]
+tinyasr = { git = "https://github.com/dkaraush/tinyasr.git", rev = "c2e03f26442ab2e4b9e14c3919a85eede2f86d84" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", features = ["serde"] }

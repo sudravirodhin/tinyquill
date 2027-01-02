@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">TinyQuill</string>
+    <string name="accessibility_service_label">TinyQuill Dictation</string>
+    <string name="accessibility_service_description">Detects editable text fields to show the offline TinyQuill floating dictation pill and insert transcribed text.</string>
+    <string name="recognition_service_label">TinyQuill Offline Speech</string>
+    <string name="notification_channel_dictation">Dictation</string>
+    <string name="notification_dictation_title">TinyQuill is listening</string>
+    <string name="notification_dictation_text">Offline speech-to-text active</string>
+    <string name="toast_copied_fallback">Could not insert directly — copied to clipboard</string>
+</resources>

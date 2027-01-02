@@ -6,3 +6,16 @@
 .cache/
 .ignore
 tools/refresh_cache.mjs
+
+# Android build artifacts & signing secrets
+android/.gradle/
+android/local.properties
+android/keystore.properties
+android/build/
+android/app/build/
+android/app/src/main/jniLibs/
+android/native/target/
+*.jks
+*.keystore
+*.apk
+*.aab
