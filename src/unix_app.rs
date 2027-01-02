@@ -6,6 +6,7 @@ use crate::audio::AudioChunk;
 use crate::config::{self, ConfigManager, MicMode};
 use crate::diarization::SpeakerEmbedder;
 use crate::dictionary::{DictionaryManager, SuggestionStore};
+use crate::errors::MicErrorInfo;
 use crate::history::HistoryStore;
 use crate::meeting::{MeetingDiarizationConfig, MeetingRecorder, MeetingStartParams};
 use crate::speakers::SpeakerStore;
@@ -92,7 +93,7 @@ enum DaemonEvent {
     },
     MicError {
         session_id: u64,
-        error: String,
+        info: MicErrorInfo,
     },
 }
 
@@ -283,8 +284,8 @@ pub fn run_daemon(no_paste: bool, socket_override: Option<PathBuf>) -> Result<()
                             audio_tx.clone(),
                             use_pre_roll,
                             move || ready_earcons.play(Earcon::Ready),
-                            move |error| {
-                                let _ = err_tx.send(DaemonEvent::MicError { session_id: id, error });
+                            move |info| {
+                                let _ = err_tx.send(DaemonEvent::MicError { session_id: id, info });
                             },
                         );
                         let done_tx = ev_tx.clone();
@@ -365,8 +366,9 @@ pub fn run_daemon(no_paste: bool, socket_override: Option<PathBuf>) -> Result<()
                     }
                 }
             }
-            DaemonEvent::MicError { session_id, error } => {
-                tracing::error!("mic error (session {session_id}): {error}");
+            DaemonEvent::MicError { session_id, info } => {
+                tracing::error!("mic error (session {session_id}): {}", info.raw);
+                eprintln!("mic error: {}", info.pill_message());
                 let matches_active = matches!(
                     session,
                     DaemonSession::Recording { id, .. } | DaemonSession::TailHold { id, .. } if id == session_id
@@ -461,7 +463,10 @@ pub fn run_interactive_dictate(no_paste: bool) -> Result<(), String> {
             audio_tx.clone(),
             cfg_mgr.current().mic_mode == MicMode::WarmPreRoll,
             move || ready_earcons.play(Earcon::Ready),
-            move |err| eprintln!("\nmic error (session {id}): {err}"),
+            move |info| {
+                tracing::error!("mic error (session {id}): {}", info.raw);
+                eprintln!("\nmic error: {}", info.pill_message());
+            },
         );
 
         worker.submit(DictationJob {

@@ -32,6 +32,7 @@ pub enum PillState {
     Transcribing,
     Downloading,
     MeetingToast,
+    Error,
 }
 
 struct PillData {
@@ -116,6 +117,10 @@ impl OverlayPill {
             margin_x: cfg.margin_x,
             margin_y: cfg.margin_y,
         })
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
     }
 
     pub fn set_layout(&mut self, cfg: &OverlayConfig) {
@@ -316,16 +321,22 @@ unsafe extern "system" fn overlay_wnd_proc(
                 right: PILL_WIDTH,
                 bottom: PILL_HEIGHT,
             };
-            // Dark zinc background (#18181B -> BGR 0x001B1818)
-            let bg_brush = CreateSolidBrush(COLORREF(0x001B_1818));
-            FillRect(hdc, &rect, bg_brush);
-            let _ = DeleteObject(bg_brush);
-
             let (state, text) = PILL_DATA
                 .get()
                 .and_then(|m| m.lock().ok())
                 .map(|d| (d.state, d.text.clone()))
                 .unwrap_or((PillState::Hidden, String::new()));
+
+            // Subtle dark crimson-zinc background for errors (#29181D -> BGR 0x001D1829);
+            // dark zinc (#18181B -> BGR 0x001B1818) for normal states.
+            let bg_color = if state == PillState::Error {
+                COLORREF(0x001D_1829)
+            } else {
+                COLORREF(0x001B_1818)
+            };
+            let bg_brush = CreateSolidBrush(bg_color);
+            FillRect(hdc, &rect, bg_brush);
+            let _ = DeleteObject(bg_brush);
 
             // COLORREF is 0x00BBGGRR
             let dot_color = match state {
@@ -334,6 +345,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                 PillState::Transcribing => COLORREF(0x00E9_A50E), // sky #0EA5E9
                 PillState::Downloading => COLORREF(0x00E9_A50E),  // sky #0EA5E9
                 PillState::MeetingToast => COLORREF(0x0044_44EF), // red #EF4444
+                PillState::Error => COLORREF(0x0044_44EF),        // red #EF4444
                 PillState::Hidden => COLORREF(0x0071_717A),
             };
             let dot_brush = CreateSolidBrush(dot_color);

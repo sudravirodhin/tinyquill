@@ -3,6 +3,7 @@ use crate::audio::earcon::{Earcon, EarconPlayer};
 use crate::audio::mic::{MicCapture, SubscriberId};
 use crate::audio::AudioChunk;
 use crate::dictionary::{self, Dictionary};
+use crate::errors::MicErrorInfo;
 use crate::teach::{
     self, CandidateRisk, TakeOutcome, TeachCandidate, MAX_TAKE_SAMPLES, NUM_TAKES,
 };
@@ -82,7 +83,7 @@ enum TeachUiEvent {
     MicError {
         take_gen: u64,
         take_idx: usize,
-        error: String,
+        info: MicErrorInfo,
     },
     Preview {
         take_gen: u64,
@@ -856,21 +857,33 @@ fn on_take_button(state: &mut TeachDialogState, idx: usize) {
 
     let tx_ready = state.event_tx.clone();
     let tx_err = state.event_tx.clone();
+    let tx_disc = state.event_tx.clone();
     // Keep no extra clone of `audio_tx`, and disable pre-roll so mouse clicks aren't prepended.
-    let mic_sub_id = state.mic.subscribe(
+    let mic_sub_id = state.mic.subscribe_session(
         audio_tx,
         false,
         move || {
             post_ui_event(hwnd_raw, &tx_ready, TeachUiEvent::MicReady { take_gen, take_idx: idx });
         },
-        move |error| {
+        move |info| {
             post_ui_event(
                 hwnd_raw,
                 &tx_err,
                 TeachUiEvent::MicError {
                     take_gen,
                     take_idx: idx,
-                    error,
+                    info,
+                },
+            );
+        },
+        move |info| {
+            post_ui_event(
+                hwnd_raw,
+                &tx_disc,
+                TeachUiEvent::MicError {
+                    take_gen,
+                    take_idx: idx,
+                    info,
                 },
             );
         },
@@ -1101,17 +1114,19 @@ fn drain_ui_events() {
                 TeachUiEvent::MicError {
                     take_gen,
                     take_idx,
-                    error,
+                    info,
                 } => {
                     if state
                         .active_take
                         .as_ref()
                         .is_some_and(|a| a.take_gen == take_gen && a.take_idx == take_idx)
                     {
+                        tracing::error!("teach mic error (take {}): {}", take_idx + 1, info.raw);
                         cancel_active_take(state);
                         state.earcons.play(Earcon::Cancel);
-                        state.take_errors[take_idx] = Some(format!("Mic error: {error}"));
-                        set_text(state.controls.footer_label, "Microphone error — try again.");
+                        let msg = info.pill_message();
+                        state.take_errors[take_idx] = Some(msg.clone());
+                        set_text(state.controls.footer_label, &msg);
                         refresh_ui(state);
                     }
                 }

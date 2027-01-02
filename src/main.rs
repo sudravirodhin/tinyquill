@@ -5,6 +5,7 @@ mod audio;
 mod config;
 mod diarization;
 mod dictionary;
+mod errors;
 mod history;
 #[cfg(windows)]
 mod hotkey;

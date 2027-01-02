@@ -422,8 +422,9 @@ fn record_cli_take(
             eprint!("\rListening... (auto-stops when you pause){:24}", "");
             let _ = io::stderr().flush();
         },
-        |err| {
-            eprintln!("\nmic error: {err}");
+        |info| {
+            tracing::error!("teach mic error: {}", info.raw);
+            eprintln!("\nmic error: {}", info.pill_message());
         },
     );
     earcons.play(Earcon::Ready);

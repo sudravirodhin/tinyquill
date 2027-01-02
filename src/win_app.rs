@@ -1,11 +1,12 @@
 ﻿use crate::asr::{DictationJob, DictationWorker, TranscriptOutcome};
 use crate::audio::earcon::{Earcon, EarconPlayer};
 use crate::audio::loopback::{self, AudioAppTarget, LoopbackTarget};
-use crate::audio::mic::{MicCapture, SubscriberId};
+use crate::audio::mic::{MicCapture, MicEvent, MicHealth, SubscriberId};
 use crate::audio::AudioChunk;
 use crate::config::{self, ConfigManager, MicMode, PillPosition};
 use crate::diarization::SpeakerEmbedder;
 use crate::dictionary::{self, AutoFix, DictionaryManager, SuggestionStore};
+use crate::errors::{self, MicErrorInfo};
 use crate::history::HistoryStore;
 use crate::hotkey::{HotkeyAction, HotkeyHook};
 use crate::meeting::{self, MeetingDiarizationConfig, MeetingRecorder, MeetingStartParams};
@@ -19,10 +20,10 @@ use crate::tray::{
     TrayIcon, TrayMenuSnapshot, TrayState, CMD_COPY_LAST, CMD_DISMISS_SUGGESTIONS,
     CMD_IGNORE_LAST_AUTOFIX, CMD_LABEL_LAST_SPEAKERS, CMD_MEETING_APP_BASE,
     CMD_MEETING_SYSTEM_AUDIO, CMD_OPEN_CONFIG, CMD_OPEN_DICTIONARY, CMD_OPEN_LOG,
-    CMD_OPEN_MEETINGS_DIR, CMD_OPEN_MODELS, CMD_PILL_POS_BASE, CMD_QUIT, CMD_RECENT_BASE,
-    CMD_RECENT_MEETING_BASE, CMD_SCAN_HISTORY, CMD_STOP_MEETING, CMD_SUGGESTION_BASE,
-    CMD_TEACH_WORD, CMD_TOGGLE_DICTATION, CMD_TOGGLE_EARCONS, CMD_TOGGLE_PRE_ROLL,
-    CMD_TOGGLE_STARTUP, WM_TRAY_ICON,
+    CMD_OPEN_MEETINGS_DIR, CMD_OPEN_MIC_SETTINGS, CMD_OPEN_MODELS, CMD_PILL_POS_BASE, CMD_QUIT,
+    CMD_RECENT_BASE, CMD_RECENT_MEETING_BASE, CMD_RETRY_MIC, CMD_SCAN_HISTORY, CMD_STOP_MEETING,
+    CMD_SUGGESTION_BASE, CMD_TEACH_WORD, CMD_TOGGLE_DICTATION, CMD_TOGGLE_EARCONS,
+    CMD_TOGGLE_PRE_ROLL, CMD_TOGGLE_STARTUP, WM_TRAY_ICON,
 };
 use std::cell::{Cell, RefCell};
 use std::ffi::OsStr;
@@ -52,11 +53,14 @@ enum AppEvent {
     DownloadProgress(String),
     ModelsReady(Result<Arc<tinyasr::Models>, String>),
     MicReady { session_id: u64, hands_free: bool },
-    MicError { session_id: u64, error: String },
+    MicError { session_id: u64, info: MicErrorInfo },
+    MicDisconnected { session_id: u64, info: MicErrorInfo },
+    MicHealthChanged { health: MicHealth, recovered: bool },
+    MicRetryResult { result: Result<(), MicErrorInfo> },
     Preview { session_id: u64, text: String },
     TailHoldElapsed { session_id: u64 },
     TranscriptDone { session_id: u64, result: Result<TranscriptOutcome, String>, duration_ms: u64 },
-    MeetingToastExpired { generation: u64 },
+    ToastExpired { generation: u64 },
     MeetingIdleStop,
     MeetingError(String),
     MeetingStopped {
@@ -92,6 +96,7 @@ enum SessionState {
     },
     Transcribing {
         id: u64,
+        mic_disconnect: Option<MicErrorInfo>,
     },
 }
 
@@ -108,9 +113,12 @@ struct AppState {
     overlay: OverlayPill,
     tray: TrayIcon,
     models: Option<Arc<tinyasr::Models>>,
+    model_error: Option<String>,
+    mic_health: MicHealth,
     worker: Option<DictationWorker>,
     meeting: Option<MeetingRecorder>,
     meeting_finalizing: Option<thread::JoinHandle<()>>,
+    meeting_stop_error: Option<String>,
     speaker_embedder: Option<Arc<SpeakerEmbedder>>,
     speaker_model_loading: bool,
     label_watcher: LabelFileWatcher,
@@ -210,7 +218,23 @@ fn run_tray_app() -> Result<(), String> {
     overlay.update(PillState::Downloading, "Loading TinyASR models...");
 
     let (event_tx, event_rx) = mpsc::channel();
-    let mic = Arc::new(MicCapture::new(cfg.mic_mode, cfg.pre_roll_ms));
+    let mic_tx = event_tx.clone();
+    let mic_hwnd_raw = hwnd.0 as isize;
+    let mic = Arc::new(MicCapture::new_with_observer(
+        cfg.mic_mode,
+        cfg.pre_roll_ms,
+        move |ev| {
+            let h = HWND(mic_hwnd_raw as *mut _);
+            match ev {
+                MicEvent::HealthChanged { health, recovered } => {
+                    post_event(h, &mic_tx, AppEvent::MicHealthChanged { health, recovered });
+                }
+                MicEvent::RetryResult { result } => {
+                    post_event(h, &mic_tx, AppEvent::MicRetryResult { result });
+                }
+            }
+        },
+    ));
 
     let wake_tx = event_tx.clone();
     let hwnd_raw = hwnd.0 as isize;
@@ -263,9 +287,12 @@ fn run_tray_app() -> Result<(), String> {
             overlay,
             tray,
             models: None,
+            model_error: None,
+            mic_health: MicHealth::Ready,
             worker: None,
             meeting: None,
             meeting_finalizing: None,
+            meeting_stop_error: None,
             speaker_embedder: None,
             speaker_model_loading: false,
             label_watcher: LabelFileWatcher::new(config::label_speakers_path()),
@@ -357,6 +384,7 @@ fn drain_events() {
                 }
                 AppEvent::ModelsReady(res) => match res {
                     Ok(loaded) => {
+                        app.model_error = None;
                         app.models = Some(Arc::clone(&loaded));
                         app.worker = Some(DictationWorker::new(loaded));
                         app.overlay.hide();
@@ -365,9 +393,11 @@ fn drain_events() {
                     }
                     Err(err) => {
                         tracing::error!("model initialization failed: {err}");
-                        app.overlay.update(PillState::Downloading, format!("Error: {err}"));
-                        app.tray
-                            .set_state(TrayState::Downloading, "TinyQuill — Model error (see log)");
+                        let msg = errors::friendly_model_error(&err);
+                        app.model_error = Some(msg.clone());
+                        refresh_idle_tray_state(app);
+                        app.earcons.play(Earcon::Cancel);
+                        show_error_toast(app, msg);
                     }
                 },
                 AppEvent::MicReady { session_id, hands_free } => {
@@ -392,8 +422,9 @@ fn drain_events() {
                         );
                     }
                 }
-                AppEvent::MicError { session_id, error } => {
-                    tracing::error!("mic error (session {session_id}): {error}");
+                AppEvent::MicError { session_id, info } => {
+                    tracing::error!("mic error (session {session_id}): {}", info.raw);
+                    app.mic_health = MicHealth::Unavailable(info.clone());
                     let active_match = matches!(
                         app.session,
                         SessionState::Recording { id, .. } | SessionState::TailHold { id, .. } if id == session_id
@@ -402,7 +433,96 @@ fn drain_events() {
                         app.hotkey.notify_manual_stop();
                         cancel_dictation(app, false);
                     }
+                    if matches!(app.session, SessionState::Idle) {
+                        refresh_idle_tray_state(app);
+                        show_error_toast(app, info.pill_message());
+                    }
                 }
+                AppEvent::MicDisconnected { session_id, info } => {
+                    tracing::warn!(
+                        "mic disconnected mid-dictation (session {session_id}): {}",
+                        info.raw
+                    );
+                    app.mic_health = MicHealth::Unavailable(info.clone());
+                    let active_match = matches!(
+                        app.session,
+                        SessionState::Recording { id, .. } | SessionState::TailHold { id, .. } if id == session_id
+                    );
+                    if active_match {
+                        app.hotkey.notify_manual_stop();
+                        let old = std::mem::replace(&mut app.session, SessionState::Idle);
+                        match old {
+                            SessionState::Recording {
+                                id,
+                                mic_sub_id,
+                                audio_tx,
+                                ..
+                            }
+                            | SessionState::TailHold {
+                                id,
+                                mic_sub_id,
+                                audio_tx,
+                                ..
+                            } => {
+                                app.mic.unsubscribe(mic_sub_id);
+                                // Drop `audio_tx` without setting `cancel` so already-captured speech flushes and pastes.
+                                drop(audio_tx);
+                                app.session = SessionState::Transcribing {
+                                    id,
+                                    mic_disconnect: Some(info),
+                                };
+                                app.tray.set_state(
+                                    TrayState::Transcribing,
+                                    "TinyQuill — Finalizing...",
+                                );
+                                app.overlay.update(PillState::Transcribing, "Finalizing...");
+                            }
+                            other => {
+                                app.session = other;
+                            }
+                        }
+                    } else if matches!(app.session, SessionState::Idle) {
+                        refresh_idle_tray_state(app);
+                    }
+                }
+                AppEvent::MicHealthChanged { health, recovered } => {
+                    app.mic_health = health.clone();
+                    if matches!(app.session, SessionState::Idle) {
+                        refresh_idle_tray_state(app);
+                        if app.meeting.is_some() {
+                            match health {
+                                MicHealth::Unavailable(_) => {
+                                    show_error_toast(
+                                        app,
+                                        "Mic lost — reconnecting (meeting still recording)"
+                                            .to_string(),
+                                    );
+                                }
+                                MicHealth::Ready if recovered => {
+                                    show_info_toast(app, "Mic reconnected".to_string());
+                                }
+                                MicHealth::Ready => {}
+                            }
+                        }
+                    }
+                }
+                AppEvent::MicRetryResult { result } => match result {
+                    Ok(()) => {
+                        app.mic_health = MicHealth::Ready;
+                        if matches!(app.session, SessionState::Idle) {
+                            refresh_idle_tray_state(app);
+                            show_info_toast(app, "Mic ready".to_string());
+                        }
+                    }
+                    Err(info) => {
+                        app.mic_health = MicHealth::Unavailable(info.clone());
+                        if matches!(app.session, SessionState::Idle) {
+                            refresh_idle_tray_state(app);
+                            app.earcons.play(Earcon::Cancel);
+                            show_error_toast(app, info.pill_message());
+                        }
+                    }
+                },
                 AppEvent::Preview { session_id, text } => {
                     if app.cfg_mgr.current().overlay.show_live_preview
                         && let SessionState::Recording { id, hands_free, .. } = &app.session
@@ -422,11 +542,19 @@ fn drain_events() {
                     }
                 }
                 AppEvent::TranscriptDone { session_id, result, duration_ms } => {
-                    if matches!(app.session, SessionState::Transcribing { id } if id == session_id) {
-                        app.session = SessionState::Idle;
-                        app.overlay.hide();
-                        refresh_idle_tray_state(app);
-                    }
+                    let mic_disconnect = match app.session {
+                        SessionState::Transcribing { id, .. } if id == session_id => {
+                            let old = std::mem::replace(&mut app.session, SessionState::Idle);
+                            app.overlay.hide();
+                            refresh_idle_tray_state(app);
+                            if let SessionState::Transcribing { mic_disconnect, .. } = old {
+                                mic_disconnect
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    };
                     match result {
                         Ok(outcome) if !outcome.text.is_empty() => {
                             if !outcome.auto_fixes.is_empty() {
@@ -446,8 +574,17 @@ fn drain_events() {
                                 paste::paste_text(&outcome.text, &app.cfg_mgr.current().paste)
                             {
                                 tracing::error!("paste failed: {e}");
+                                app.earcons.play(Earcon::Cancel);
+                                show_error_toast(app, errors::friendly_paste_error(&e));
+                            } else if mic_disconnect.is_some() {
+                                app.earcons.play(Earcon::Cancel);
+                                show_error_toast(
+                                    app,
+                                    "Mic lost — pasted what was heard".to_string(),
+                                );
+                            } else {
+                                app.earcons.play(Earcon::Done);
                             }
-                            app.earcons.play(Earcon::Done);
                             tracing::info!(
                                 "transcribed {} chars in {} ms",
                                 outcome.text.len(),
@@ -457,26 +594,33 @@ fn drain_events() {
                         Ok(outcome) => {
                             let _ = app.suggestions.record_many(&outcome.suggestions);
                             tracing::info!("empty transcript ({duration_ms} ms)");
+                            if let Some(info) = mic_disconnect {
+                                app.earcons.play(Earcon::Cancel);
+                                show_error_toast(app, info.pill_message());
+                            }
                         }
                         Err(e) => {
                             tracing::error!("transcription failed: {e}");
                             app.earcons.play(Earcon::Cancel);
+                            show_error_toast(app, errors::friendly_transcription_error(&e));
                         }
                     }
                 }
-                AppEvent::MeetingToastExpired { generation } => {
+                AppEvent::ToastExpired { generation } => {
                     if generation == app.toast_gen && matches!(app.session, SessionState::Idle) {
                         app.overlay.hide();
                     }
                 }
                 AppEvent::MeetingIdleStop => {
                     if app.meeting.is_some() {
+                        app.meeting_stop_error = None;
                         stop_meeting_async(app, true);
                     }
                 }
                 AppEvent::MeetingError(err) => {
                     tracing::error!("meeting recording error: {err}");
                     if app.meeting.is_some() {
+                        app.meeting_stop_error = Some(errors::friendly_meeting_runtime_error(&err));
                         stop_meeting_async(app, true);
                     }
                 }
@@ -523,7 +667,7 @@ fn drain_events() {
                         } else {
                             format!("Saved \"{term}\" (already in dictionary)")
                         };
-                        show_meeting_toast(app, msg);
+                        show_info_toast(app, msg);
                     }
                 }
             }
@@ -636,16 +780,21 @@ fn start_dictation(app: &mut AppState, hands_free: bool) {
     let h_raw = app.hwnd.0 as isize;
     let tx_ready = app.event_tx.clone();
     let tx_err = app.event_tx.clone();
-    let mic_sub_id = app.mic.subscribe(
+    let tx_disc = app.event_tx.clone();
+    let mic_sub_id = app.mic.subscribe_session(
         audio_tx.clone(),
         use_pre_roll,
         move || {
             let h = HWND(h_raw as *mut _);
             post_event(h, &tx_ready, AppEvent::MicReady { session_id, hands_free });
         },
-        move |error| {
+        move |info| {
             let h = HWND(h_raw as *mut _);
-            post_event(h, &tx_err, AppEvent::MicError { session_id, error });
+            post_event(h, &tx_err, AppEvent::MicError { session_id, info });
+        },
+        move |info| {
+            let h = HWND(h_raw as *mut _);
+            post_event(h, &tx_disc, AppEvent::MicDisconnected { session_id, info });
         },
     );
 
@@ -750,7 +899,10 @@ fn finalize_session(app: &mut AppState, session_id: u64) {
     };
     app.mic.unsubscribe(mic_sub_id);
     // Moving to Transcribing drops `audio_tx`, closing the channel so ASR runs `session.finish()`.
-    app.session = SessionState::Transcribing { id: session_id };
+    app.session = SessionState::Transcribing {
+        id: session_id,
+        mic_disconnect: None,
+    };
     app.tray.set_state(TrayState::Transcribing, "TinyQuill — Finalizing...");
     app.overlay.update(PillState::Transcribing, "Finalizing...");
 }
@@ -779,7 +931,17 @@ fn cancel_dictation(app: &mut AppState, silent: bool) {
 }
 
 fn refresh_idle_tray_state(app: &AppState) {
-    if let Some(m) = app.meeting.as_ref() {
+    if let Some(ref err) = app.model_error {
+        app.tray
+            .set_state(TrayState::Warning, &format!("TinyQuill — {err}"));
+    } else if let MicHealth::Unavailable(ref info) = app.mic_health {
+        let tip = if app.meeting.is_some() {
+            format!("TinyQuill — Meeting (mic lost: {})", info.tray_summary())
+        } else {
+            format!("TinyQuill — Mic unavailable: {}", info.tray_summary())
+        };
+        app.tray.set_state(TrayState::Warning, &tip);
+    } else if let Some(m) = app.meeting.as_ref() {
         let tip = format!("TinyQuill — Recording Meeting ({})", m.target_label());
         app.tray.set_state(TrayState::Meeting, &tip);
     } else if app.meeting_finalizing.is_some() {
@@ -794,31 +956,50 @@ fn refresh_idle_tray_state(app: &AppState) {
     }
 }
 
-fn show_meeting_toast(app: &mut AppState, text: String) {
+fn show_info_toast(app: &mut AppState, text: String) {
+    show_toast_with_duration(app, PillState::MeetingToast, text, 2500, false);
+}
+
+fn show_error_toast(app: &mut AppState, text: String) {
+    show_toast_with_duration(app, PillState::Error, text, 4000, true);
+}
+
+fn show_toast_with_duration(
+    app: &mut AppState,
+    state: PillState,
+    text: String,
+    duration_ms: u64,
+    balloon_if_disabled: bool,
+) {
     if !matches!(app.session, SessionState::Idle) {
+        return;
+    }
+    if balloon_if_disabled && !app.overlay.is_enabled() {
+        app.tray.show_balloon("TinyQuill", &text, state == PillState::Error);
         return;
     }
     app.toast_gen = app.toast_gen.wrapping_add(1);
     let generation = app.toast_gen;
-    app.overlay.update(PillState::MeetingToast, text);
+    app.overlay.update(state, text);
     let h_raw = app.hwnd.0 as isize;
     let tx = app.event_tx.clone();
     let _ = thread::Builder::new()
         .name("tinyquill-toast".into())
         .spawn(move || {
-            thread::sleep(Duration::from_millis(2500));
+            thread::sleep(Duration::from_millis(duration_ms));
             let h = HWND(h_raw as *mut _);
-            post_event(h, &tx, AppEvent::MeetingToastExpired { generation });
+            post_event(h, &tx, AppEvent::ToastExpired { generation });
         });
 }
 
 fn toggle_meeting_hotkey(app: &mut AppState) {
     if app.meeting.is_some() {
+        app.meeting_stop_error = None;
         stop_meeting_async(app, true);
         return;
     }
     if app.meeting_finalizing.is_some() {
-        show_meeting_toast(app, "Still finalizing previous meeting...".to_string());
+        show_info_toast(app, "Still finalizing previous meeting...".to_string());
         return;
     }
     reload_config_if_changed(app);
@@ -854,7 +1035,7 @@ fn start_meeting(app: &mut AppState, target: LoopbackTarget) {
         return;
     }
     if app.meeting_finalizing.is_some() {
-        show_meeting_toast(app, "Still finalizing previous meeting...".to_string());
+        show_info_toast(app, "Still finalizing previous meeting...".to_string());
         return;
     }
     if app.models.is_none() {
@@ -981,17 +1162,18 @@ fn start_meeting_with_embedder(
                 refresh_idle_tray_state(app);
             }
             app.earcons.play(Earcon::Ready);
-            show_meeting_toast(app, format!("Recording: {label}"));
+            show_info_toast(app, format!("Recording: {label}"));
         }
         Err(err) => {
             tracing::error!("failed to start meeting recording: {err}");
             app.earcons.play(Earcon::Cancel);
-            show_meeting_toast(app, format!("Meeting error: {err}"));
+            show_error_toast(app, errors::friendly_meeting_start_error(&err));
         }
     }
 }
 
 fn handle_meeting_stopped(app: &mut AppState, show_toast: bool, result: Result<PathBuf, String>) {
+    let stop_error = app.meeting_stop_error.take();
     if matches!(app.session, SessionState::Idle) {
         app.overlay.hide();
         refresh_idle_tray_state(app);
@@ -1004,16 +1186,21 @@ fn handle_meeting_stopped(app: &mut AppState, show_toast: bool, result: Result<P
                 .and_then(|s| s.to_str())
                 .unwrap_or("meeting.md")
                 .to_string();
-            if show_toast {
+            if let Some(err_msg) = stop_error {
+                if show_toast {
+                    app.earcons.play(Earcon::Cancel);
+                    show_error_toast(app, format!("{err_msg} ({fname})"));
+                }
+            } else if show_toast {
                 app.earcons.play(Earcon::Done);
-                show_meeting_toast(app, format!("Saved: {fname}"));
+                show_info_toast(app, format!("Saved: {fname}"));
             }
         }
         Err(err) => {
             tracing::error!("failed to finalize meeting transcript: {err}");
             if show_toast {
                 app.earcons.play(Earcon::Cancel);
-                show_meeting_toast(app, format!("Save error: {err}"));
+                show_error_toast(app, errors::friendly_meeting_save_error(&err));
             }
         }
     }
@@ -1106,7 +1293,9 @@ fn show_tray_menu() {
         );
         let meeting_active_label = app.meeting.as_ref().map(|m| m.target_label().to_string());
         let meeting_finalizing = app.meeting_finalizing.is_some();
-        let status_line = if app.worker.is_none() {
+        let status_line = if let Some(ref err) = app.model_error {
+            format!("TinyQuill — {err}")
+        } else if app.worker.is_none() {
             "TinyQuill — Loading models...".to_string()
         } else if is_recording {
             "TinyQuill — Listening".to_string()
@@ -1114,11 +1303,27 @@ fn show_tray_menu() {
             format!("TinyQuill — Recording Meeting ({lbl})")
         } else if meeting_finalizing {
             "TinyQuill — Finalizing meeting...".to_string()
+        } else if matches!(app.mic_health, MicHealth::Unavailable(_)) {
+            "TinyQuill — Microphone unavailable".to_string()
         } else {
             format!(
                 "TinyQuill — Ready ({})",
                 app.cfg_mgr.current().hotkey.chord.display_label()
             )
+        };
+        let (mic_error_detail, mic_settings_label) = match &app.mic_health {
+            MicHealth::Unavailable(info) => {
+                let settings_lbl = if info.is_permission_denied() {
+                    "Open Mic Privacy Settings"
+                } else {
+                    "Open Sound Settings"
+                };
+                (
+                    Some(format!("Mic: {}", info.tray_summary())),
+                    Some(settings_lbl.to_string()),
+                )
+            }
+            MicHealth::Ready => (None, None),
         };
         if app.dict_mgr.reload_if_changed(app.cfg_mgr.current()) {
             app.suggestions.prune_known(&app.dict_mgr.current());
@@ -1137,6 +1342,8 @@ fn show_tray_menu() {
         Some(TrayMenuSnapshot {
             hwnd: app.hwnd,
             status_line,
+            mic_error_detail,
+            mic_settings_label,
             is_recording,
             models_ready: app.models.is_some(),
             meeting_active_label,
@@ -1174,6 +1381,18 @@ fn show_tray_menu() {
             SessionState::Recording { .. } | SessionState::TailHold { .. }
         );
         match cmd {
+            CMD_RETRY_MIC => {
+                app.mic.retry_now();
+            }
+            CMD_OPEN_MIC_SETTINGS => {
+                let uri = match &app.mic_health {
+                    MicHealth::Unavailable(info) if info.is_permission_denied() => {
+                        "ms-settings:privacy-microphone"
+                    }
+                    _ => "ms-settings:sound",
+                };
+                open_with_shell(Path::new(uri));
+            }
             CMD_TOGGLE_DICTATION => {
                 if is_recording {
                     app.hotkey.notify_manual_stop();
@@ -1276,6 +1495,7 @@ fn show_tray_menu() {
                 open_with_shell(&config::log_path());
             }
             CMD_STOP_MEETING => {
+                app.meeting_stop_error = None;
                 stop_meeting_async(app, true);
             }
             CMD_MEETING_SYSTEM_AUDIO => {

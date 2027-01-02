@@ -265,11 +265,12 @@ impl MeetingRecorder {
             mic_tx.clone(),
             false,
             || {},
-            move |msg| {
+            move |info| {
+                tracing::error!("meeting mic error: {}", info.raw);
                 if let Ok(mut g) = err_mic.lock()
                     && let Some(cb) = g.take()
                 {
-                    cb(format!("microphone error: {msg}"));
+                    cb(format!("microphone error: {}", info.raw));
                 }
             },
         );

@@ -12,8 +12,8 @@ use windows::Win32::Graphics::Gdi::{
     DIB_RGB_COLORS,
 };
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-    NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_ERROR, NIIF_NOSOUND,
+    NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos,
@@ -43,6 +43,8 @@ pub const CMD_OPEN_MEETINGS_DIR: usize = 1015;
 pub const CMD_MEETING_SYSTEM_AUDIO: usize = 1016;
 pub const CMD_LABEL_LAST_SPEAKERS: usize = 1017;
 pub const CMD_TEACH_WORD: usize = 1018;
+pub const CMD_RETRY_MIC: usize = 1019;
+pub const CMD_OPEN_MIC_SETTINGS: usize = 1020;
 pub const CMD_RECENT_BASE: usize = 2000;
 pub const CMD_SUGGESTION_BASE: usize = 2100;
 pub const CMD_PILL_POS_BASE: usize = 2200;
@@ -57,6 +59,7 @@ pub enum TrayState {
     HandsFree,
     Transcribing,
     Meeting,
+    Warning,
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -66,6 +69,8 @@ fn wide(s: &str) -> Vec<u16> {
 pub struct TrayMenuSnapshot {
     pub hwnd: HWND,
     pub status_line: String,
+    pub mic_error_detail: Option<String>,
+    pub mic_settings_label: Option<String>,
     pub is_recording: bool,
     pub models_ready: bool,
     pub meeting_active_label: Option<String>,
@@ -84,7 +89,7 @@ pub struct TrayMenuSnapshot {
 
 pub struct TrayIcon {
     hwnd: HWND,
-    icons: [HICON; 6],
+    icons: [HICON; 7],
 }
 
 impl TrayIcon {
@@ -96,6 +101,7 @@ impl TrayIcon {
             make_circle_icon([0xF5, 0x9E, 0x0B]), // HandsFree (amber)
             make_circle_icon([0x38, 0xBD, 0xF8]), // Transcribing (light sky)
             make_circle_icon([0xEF, 0x44, 0x44]), // Meeting (red)
+            make_warning_icon(),                  // Warning (red + '!')
         ];
         let mut nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
@@ -106,7 +112,7 @@ impl TrayIcon {
             hIcon: icons[0],
             ..Default::default()
         };
-        write_tip(&mut nid.szTip, tooltip);
+        write_wide_buf(&mut nid.szTip, tooltip);
         let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
         if !ok.as_bool() {
             return Err("Shell_NotifyIconW(NIM_ADD) failed".to_string());
@@ -122,6 +128,7 @@ impl TrayIcon {
             TrayState::HandsFree => 3,
             TrayState::Transcribing => 4,
             TrayState::Meeting => 5,
+            TrayState::Warning => 6,
         };
         let mut nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
@@ -131,7 +138,24 @@ impl TrayIcon {
             hIcon: self.icons[idx],
             ..Default::default()
         };
-        write_tip(&mut nid.szTip, tooltip);
+        write_wide_buf(&mut nid.szTip, tooltip);
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
+    }
+
+    pub fn show_balloon(&self, title: &str, body: &str, is_error: bool) {
+        let flags = (if is_error { NIIF_ERROR } else { NIIF_WARNING }) | NIIF_NOSOUND;
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.hwnd,
+            uID: TRAY_ICON_ID,
+            uFlags: NIF_INFO,
+            dwInfoFlags: flags,
+            ..Default::default()
+        };
+        write_wide_buf(&mut nid.szInfoTitle, title);
+        write_wide_buf(&mut nid.szInfo, body);
         unsafe {
             let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
         }
@@ -146,6 +170,29 @@ impl TrayIcon {
                 0,
                 PCWSTR(wide(&snap.status_line).as_ptr()),
             );
+            if let Some(ref detail) = snap.mic_error_detail {
+                let _ = AppendMenuW(
+                    menu,
+                    MF_STRING | MF_DISABLED | MF_GRAYED,
+                    0,
+                    PCWSTR(wide(detail).as_ptr()),
+                );
+                let _ = AppendMenuW(
+                    menu,
+                    MF_STRING,
+                    CMD_RETRY_MIC,
+                    PCWSTR(wide("Retry Microphone").as_ptr()),
+                );
+                if let Some(ref lbl) = snap.mic_settings_label {
+                    let _ = AppendMenuW(
+                        menu,
+                        MF_STRING,
+                        CMD_OPEN_MIC_SETTINGS,
+                        PCWSTR(wide(lbl).as_ptr()),
+                    );
+                }
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            }
             let toggle_label = if snap.is_recording {
                 "Stop Dictation"
             } else {
@@ -515,7 +562,7 @@ impl Drop for TrayIcon {
     }
 }
 
-fn write_tip(dst: &mut [u16; 128], text: &str) {
+fn write_wide_buf<const N: usize>(dst: &mut [u16; N], text: &str) {
     let w: Vec<u16> = OsStr::new(text).encode_wide().collect();
     let len = w.len().min(dst.len() - 1);
     dst.fill(0);
@@ -524,6 +571,15 @@ fn write_tip(dst: &mut [u16; 128], text: &str) {
 
 /// Programmatically builds a crisp 32x32 anti-aliased RGBA tray dot icon.
 fn make_circle_icon(rgb: [u8; 3]) -> HICON {
+    make_dot_icon(rgb, false)
+}
+
+/// Red warning dot with a centered white `!` glyph to distinguish mic/model errors from Meeting Mode.
+fn make_warning_icon() -> HICON {
+    make_dot_icon([0xEF, 0x44, 0x44], true)
+}
+
+fn make_dot_icon(rgb: [u8; 3], draw_exclamation: bool) -> HICON {
     let size = 32i32;
     let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
@@ -553,7 +609,12 @@ fn make_circle_icon(rgb: [u8; 3]) -> HICON {
                 let dx = x as f32 - center;
                 let dy = y as f32 - center;
                 let d = (dx * dx + dy * dy).sqrt();
-                let (r, g, b, a) = if d <= inner_r {
+                let is_glyph = draw_exclamation
+                    && (14..=17).contains(&x)
+                    && ((8..=18).contains(&y) || (21..=24).contains(&y));
+                let (r, g, b, a) = if is_glyph {
+                    (250.0, 250.0, 250.0, 1.0)
+                } else if d <= inner_r {
                     (rgb[0] as f32, rgb[1] as f32, rgb[2] as f32, 1.0)
                 } else if d <= outer_r {
                     // Dark zinc ring border for readability on light/dark taskbars.
